@@ -34,12 +34,12 @@ The monitor is 115200 baud. Type a command and press Enter. Exit the monitor wit
 1. After flashing, join the `Wii-Bridge-XXXX` access point. A new bridge with no saved Wi-Fi configuration uses `12345678` for initial setup. An existing bridge keeps its saved Wi-Fi and API token.
 2. Open [http://192.168.4.1/](http://192.168.4.1/) and select **Start setup and scan**. The bridge scans for about 20 seconds and adds networks as it finds them. Continue in the same tab.
 3. Pick a scanned 2.4 GHz network or enter the SSID manually for a hidden network. Enter the password and select **Test connection**. If the setup network briefly drops during the test, rejoin it and return to the setup tab.
-4. After the bridge obtains an IP address, save the displayed address and API token, then select **Finish setup and restart**. Rejoin your home Wi-Fi and open the bridge address. Use the API token for the web controls and Home Assistant. The Wii itself stays on Bluetooth.
+4. Select **Finish setup and restart**, rejoin your home Wi-Fi, then select **Open Wii Bridge controls** in the same setup tab. The one-time link signs that browser in. **Wake Wii** and **Shut down Wii** work directly in this page before any Home Assistant configuration. It expires ten minutes after the ESP32 restarts. **Home Assistant** in the controls shows the full authorization value. If you plan to use a different browser, the setup page also has a **Manual sign-in backup**. The Wii itself stays on Bluetooth.
 5. To recover from a saved network you can no longer reach, enter `wifi setup` in the serial monitor. Recovery uses the generated setup AP password, which the local `wifi` command displays. The Wi-Fi settings and Wii bond are independent.
 
 The initial AP uses a shared password and local HTTP. Anyone connected to that setup AP can start onboarding before it is finished. Provision from a trusted location and finish setup to close the AP. A failed connection test leaves the bridge in setup without saving the credentials. The firmware sets its DHCP hostname to `wii-bridge`. Use the displayed DHCP IP until you have a reservation or a local DNS record.
 
-The ESP32 rejoins its saved network automatically. The AP password, API token, and Wi-Fi configuration are stored locally in flash. Use the HTTP API on a trusted LAN and keep the token private. This first network build provides local transport over HTTP and does not include TLS or signed-image enforcement.
+The ESP32 rejoins its saved network automatically. The signed-in browser remembers its token for that bridge address until you sign out or clear its site data. The AP password, API token, and Wi-Fi configuration are stored locally in flash. Use the HTTP API on a trusted LAN and keep the token private. This first network build provides local transport over HTTP and does not include TLS or signed-image enforcement.
 
 ### REST API
 
@@ -76,7 +76,7 @@ rest_command:
       Authorization: !secret wii_bridge_authorization
 ```
 
-In your private `secrets.yaml`, replace the example hostname with the ESP32's IP address or DNS name and replace `YOUR_TOKEN` with the token shown by the serial `wifi` command.
+In your private `secrets.yaml`, replace the example hostname with the ESP32's IP address or DNS name and copy the authorization value from **Home Assistant** on the bridge controls page in place of `Bearer YOUR_TOKEN`.
 
 ```yaml
 wii_bridge_wake_url: "http://wii-bridge.home.arpa/api/power/on"
@@ -98,8 +98,8 @@ The HID responses cover synchronization diagnostics and a neutral controller rep
 
 | Test | Status |
 |---|---|
-| Build with the specified ESP-IDF for 4 MB ESP32 | Passed through 0.2.2. |
-| Wi-Fi, REST, Home Assistant and OTA on the ESP32 | 0.2.1 initially found no SSIDs on the test network. The multi-pass discovery flow in 0.2.2 is pending hardware validation. |
+| Build with the specified ESP-IDF for 4 MB ESP32 | Passed through 0.2.3. |
+| Wi-Fi, REST, Home Assistant and OTA on the ESP32 | 0.2.1 initially found no SSIDs. The bridge joined the test network with 0.2.2 and presented its LAN sign-in page. The 0.2.3 setup-to-controls link and LAN power requests are pending hardware validation. |
 | Flash and serial boot | 0.1.0 passed on the ESP32-D0WD-V3. Esptool verified all three flash writes, and the firmware reported `Controller ready` at 115200 baud. |
 | Initial sync | 0.1.0 saved a key after Bluetooth authentication, before HID initialized. 0.1.1 adds a minimal HID SDP responder and requires HID initialization before storing a fresh bond. A fresh 0.1.1 pairing was followed by a confirmed wake. |
 | HCI power transaction | Passed twice at the controller. The bridge requested `0x15` and received successful local disconnect completion with reason `0x16`. A later page attempt returned HCI status `0x13` before any power request. |

@@ -26,10 +26,12 @@ output { display:block; overflow-wrap:anywhere; padding:.5rem 0; } summary { cur
 <button class="primary" id="join">Test connection</button>
 </form>
 <div id="setup-finish" hidden>
-<p>Save this token for the web controls and Home Assistant.</p>
-<label>API token<input id="setup-token" type="text" readonly></label>
-<p>Bridge address <a id="bridge-address"></a></p>
+<p>Finish setup, rejoin your home Wi-Fi, then use the link below to open the controls.</p>
 <button class="primary" id="finish">Finish setup and restart</button>
+<p><a id="bridge-address" hidden>Open Wii Bridge controls</a></p>
+<details><summary>Manual sign-in backup</summary>
+<label>API token<input id="setup-token" type="text" readonly></label>
+</details>
 </div>
 </section>
 <section id="authentication" aria-label="Authentication" hidden>
@@ -37,8 +39,8 @@ output { display:block; overflow-wrap:anywhere; padding:.5rem 0; } summary { cur
 <label>API token<input id="token" type="password" maxlength="32" autocomplete="off" required></label>
 <button class="primary">Connect</button>
 </form>
-<output id="message" aria-live="polite"></output>
 </section>
+<output id="message" aria-live="polite"></output>
 <div id="controls" hidden>
 <section aria-label="Wii controls">
 <h2>Console</h2>
@@ -50,6 +52,13 @@ output { display:block; overflow-wrap:anywhere; padding:.5rem 0; } summary { cur
 </div>
 <output id="status" aria-live="polite"></output>
 </section>
+<details id="ha">
+<summary>Home Assistant</summary>
+<p>Use this value in the Authorization header of your Home Assistant REST commands.</p>
+<label>Authorization<input id="ha-token" type="text" readonly></label>
+<p><button id="copy-token">Select authorization value</button></p>
+<p><button id="sign-out">Sign out of this browser</button></p>
+</details>
 <details id="wifi">
 <summary>Wi-Fi configuration</summary>
 <form id="wifi-form">
@@ -77,6 +86,9 @@ let scanning = false;
 let previousNetworks = '';
 let checking = false;
 let bridgeUrl;
+let token = '';
+let timer;
+const TOKEN_STORE = 'wii-bridge-lan-token';
 const setupNote = text => { el('setup-note').textContent = text; };
 
 async function setupRequest(path, {method = 'GET', body} = {}) {
@@ -146,10 +158,8 @@ async function refreshSetup() {
     el('scan').disabled = s.stage === 'joining' || scanning;
     if (s.stage === 'connected') {
       bridgeUrl = 'http://' + s.ip + '/';
-      el('bridge-address').textContent = bridgeUrl;
-      el('bridge-address').href = bridgeUrl;
       el('setup-token').value = s.token;
-      setupNote('Wi-Fi connected. Keep the address and token, then finish setup.');
+      setupNote('Wi-Fi connected. Finish setup to get the sign-in link.');
     } else if (s.stage === 'failed' && !scanning) {
       setupNote('Could not join Wi-Fi' + (s.reason ? ' (reason ' + s.reason + ')' : '') +
         '. Check the network name and password, or try scanning again.');
@@ -212,27 +222,24 @@ el('setup-form').onsubmit = async event => {
 el('finish').onclick = async () => {
   el('finish').disabled = true;
   try {
-    await setupRequest('/api/setup/finish', {method:'POST'});
+    const result = await setupRequest('/api/setup/finish', {method:'POST'});
     clearInterval(setupTimer);
     storeSetupKey('');
-    setupNote('Setup saved. Rejoin your home Wi-Fi, then open ' + bridgeUrl);
+    const link = el('bridge-address');
+    link.href = bridgeUrl + (result.handoff ? '#setup=' + result.handoff : '');
+    link.hidden = false;
+    setupNote('Setup saved. Rejoin your home Wi-Fi, then select Open Wii Bridge controls below.');
   } catch (error) { el('finish').disabled = false; setupNote(error.message); }
 };
-setupRequest('/api/setup').then(info => {
-  el('setup').hidden = !info.setup;
-  el('authentication').hidden = info.setup;
-  if (info.setup) {
-    try { setupKey = sessionStorage.getItem('wii-bridge-setup') || ''; } catch (_) {}
-    if (setupKey) resumeSetup();
-  }
-}).catch(() => { el('authentication').hidden = false; });
-let token = '';
-let timer;
 async function request(path, body, headers = {}, method = 'POST') {
   const res = await fetch(path, {method, body, cache:'no-store',
     headers:{...headers, Authorization:'Bearer ' + token}});
   const result = await res.json();
-  if (!res.ok) throw new Error(result.error || 'Request failed');
+  if (!res.ok) {
+    const error = new Error(result.error || 'Request failed');
+    error.status = res.status;
+    throw error;
+  }
   return result;
 }
 async function status() {
@@ -243,19 +250,81 @@ async function status() {
   return s;
 }
 function feedback(text) { el('message').textContent = text; }
-el('auth').onsubmit = async event => {
-  event.preventDefault();
-  token = el('token').value.trim();
+function rememberToken(value) {
   try {
-    const s = await status();
+    if (value) localStorage.setItem(TOKEN_STORE, value);
+    else localStorage.removeItem(TOKEN_STORE);
+  } catch (_) {}
+}
+
+async function signIn(value) {
+  token = value;
+  try {
+    await status();
+    rememberToken(token);
     el('token').value = '';
+    el('ha-token').value = 'Bearer ' + token;
+    el('authentication').hidden = true;
     el('controls').hidden = false;
-    el('wifi').open = s.setup_mode;
-    feedback(s.setup_mode ? 'Enter your home Wi-Fi credentials below.' : 'Connected to the bridge.');
+    feedback('');
     clearInterval(timer);
     timer = setInterval(() => status().catch(() => {}), 1800);
-  } catch (error) { el('controls').hidden = true; feedback(error.message); }
+  } catch (error) {
+    token = '';
+    el('controls').hidden = true;
+    el('authentication').hidden = false;
+    if (error.status === 401) rememberToken('');
+    feedback(error.message);
+  }
+}
+
+async function initialize() {
+  try {
+    const info = await setupRequest('/api/setup');
+    el('setup').hidden = !info.setup;
+    el('authentication').hidden = info.setup;
+    if (info.setup) {
+      try { setupKey = sessionStorage.getItem('wii-bridge-setup') || ''; } catch (_) {}
+      if (setupKey) resumeSetup();
+      return;
+    }
+    const code = new URLSearchParams(location.hash.slice(1)).get('setup');
+    if (code && /^[a-f0-9]{32}$/.test(code)) {
+      const res = await fetch('/api/setup/handoff', {method:'POST', cache:'no-store',
+        headers:{Authorization:'Bearer ' + code}});
+      const result = await res.json();
+      if (res.ok) {
+        history.replaceState(null, '', location.pathname + location.search);
+        await signIn(result.token);
+        return;
+      }
+      if (res.status === 403) history.replaceState(null, '', location.pathname + location.search);
+      feedback(result.error || 'Could not use the setup sign-in link.');
+    }
+    let saved = '';
+    try { saved = localStorage.getItem(TOKEN_STORE) || ''; } catch (_) {}
+    if (saved) await signIn(saved);
+  } catch (error) {
+    el('authentication').hidden = false;
+    feedback(error.message);
+  }
+}
+
+el('auth').onsubmit = event => {
+  event.preventDefault();
+  signIn(el('token').value.trim());
 };
+el('ha-token').onclick = () => el('ha-token').select();
+el('copy-token').onclick = () => { el('ha-token').focus(); el('ha-token').select(); };
+el('sign-out').onclick = () => {
+  rememberToken('');
+  token = '';
+  clearInterval(timer);
+  el('ha-token').value = '';
+  el('controls').hidden = true;
+  el('authentication').hidden = false;
+};
+initialize();
 document.querySelectorAll('[data-path]').forEach(button => {
   button.onclick = async () => {
     if (button.dataset.confirm && !confirm(button.dataset.confirm)) return;

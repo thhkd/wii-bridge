@@ -64,6 +64,8 @@ static atomic_bool scan_stop;
 static atomic_uint scan_rounds;
 static atomic_int scan_error;
 static char setup_key[33];
+static char handoff_key[33];
+static int64_t handoff_deadline;
 static struct wifi_credentials trial_credentials;
 static int64_t trial_deadline;
 enum trial_state { TRIAL_NONE, TRIAL_JOINING, TRIAL_CONNECTED, TRIAL_FAILED };
@@ -457,7 +459,7 @@ static esp_err_t api_control(httpd_req_t *req)
     return json(req, action == BRIDGE_STATUS || action == BRIDGE_UNPAIR ? "200 OK" : "202 Accepted", body);
 }
 
-static esp_err_t restart_response(httpd_req_t *req)
+static esp_err_t restart_with_response(httpd_req_t *req, const char *response)
 {
     if (restarting) {
         return json(req, "409 Conflict", "{\"error\":\"reboot already pending\"}");
@@ -467,7 +469,12 @@ static esp_err_t restart_response(httpd_req_t *req)
         return json(req, "500 Internal Server Error", "{\"error\":\"reboot scheduler failed\"}");
     }
     restarting = true;
-    return json(req, "202 Accepted", "{\"rebooting\":true}");
+    return json(req, "202 Accepted", response);
+}
+
+static esp_err_t restart_response(httpd_req_t *req)
+{
+    return restart_with_response(req, "{\"rebooting\":true}");
 }
 
 static esp_err_t api_reboot(httpd_req_t *req)
@@ -478,14 +485,28 @@ static esp_err_t api_reboot(httpd_req_t *req)
     return restart_response(req);
 }
 
-static esp_err_t save_wifi(httpd_req_t *req, const struct wifi_credentials *config)
+static esp_err_t save_wifi(httpd_req_t *req, const struct wifi_credentials *config,
+                          const char *handoff)
 {
-    if (nvs_set_blob(network_storage, "wifi_v1", config, sizeof(*config)) != ESP_OK ||
-        nvs_set_u8(network_storage, "setup_once", 0) != ESP_OK ||
-        nvs_commit(network_storage) != ESP_OK) {
+    esp_err_t result = nvs_set_blob(network_storage, "wifi_v1", config, sizeof(*config));
+    if (result == ESP_OK) {
+        result = nvs_set_u8(network_storage, "setup_once", 0);
+    }
+    if (result == ESP_OK && handoff) {
+        result = nvs_set_str(network_storage, "handoff_v1", handoff);
+    }
+    if (result == ESP_OK) {
+        result = nvs_commit(network_storage);
+    }
+    if (result != ESP_OK) {
         return json(req, "500 Internal Server Error", "{\"error\":\"could not save Wi-Fi settings\"}");
     }
-    return restart_response(req);
+    if (!handoff) {
+        return restart_response(req);
+    }
+    char body[82];
+    snprintf(body, sizeof(body), "{\"rebooting\":true,\"handoff\":\"%s\"}", handoff);
+    return restart_with_response(req, body);
 }
 
 static esp_err_t api_finish_setup(httpd_req_t *req)
@@ -496,7 +517,39 @@ static esp_err_t api_finish_setup(httpd_req_t *req)
     if (atomic_load(&trial_state) != TRIAL_CONNECTED || restarting) {
         return json(req, "409 Conflict", "{\"error\":\"The bridge must finish joining your Wi-Fi first\"}");
     }
-    return save_wifi(req, &trial_credentials);
+    char handoff[33];
+    random_hex(handoff, 32);
+    return save_wifi(req, &trial_credentials, handoff);
+}
+
+static void load_handoff(void)
+{
+    // Consume the persistent copy on the first station boot. Later restarts cannot replay it.
+    size_t length = sizeof(handoff_key);
+    esp_err_t result = nvs_get_str(network_storage, "handoff_v1", handoff_key, &length);
+    if (result == ESP_ERR_NVS_NOT_FOUND) {
+        return;
+    }
+    if (nvs_erase_key(network_storage, "handoff_v1") == ESP_OK &&
+        nvs_commit(network_storage) == ESP_OK && result == ESP_OK && length == sizeof(handoff_key)) {
+        handoff_deadline = esp_timer_get_time() + INT64_C(600000000);
+    }
+}
+
+static esp_err_t api_handoff(httpd_req_t *req)
+{
+    if (setup_mode || !handoff_deadline || esp_timer_get_time() >= handoff_deadline ||
+        !authorized_key(req, handoff_key)) {
+        return json(req, "403 Forbidden", "{\"error\":\"Setup sign-in link is invalid, expired or already used\"}");
+    }
+    char body[58];
+    snprintf(body, sizeof(body), "{\"token\":\"%s\"}", secrets.token);
+    const esp_err_t sent = json(req, "200 OK", body);
+    if (sent == ESP_OK) {
+        handoff_deadline = 0;
+        memset(handoff_key, 0, sizeof(handoff_key));
+    }
+    return sent;
 }
 
 static esp_err_t api_wifi(httpd_req_t *req)
@@ -535,7 +588,7 @@ static esp_err_t api_wifi(httpd_req_t *req)
     strcpy(config.password, password->valuestring);
     cJSON_Delete(object);
     if (!setup_mode) {
-        return save_wifi(req, &config);
+        return save_wifi(req, &config, NULL);
     }
     int stage = atomic_load(&trial_state);
     if (stage == TRIAL_JOINING || stage == TRIAL_CONNECTED) {
@@ -613,6 +666,7 @@ static esp_err_t start_server(void)
         {"/api/setup/scan", HTTP_POST, api_scan_start, NULL},
         {"/api/setup/scan", HTTP_GET, api_scan_status, NULL},
         {"/api/setup/finish", HTTP_POST, api_finish_setup, NULL},
+        {"/api/setup/handoff", HTTP_POST, api_handoff, NULL},
         {"/api/status", HTTP_GET, api_control, (void *)&status},
         {"/api/power/on", HTTP_POST, api_control, (void *)&wake},
         {"/api/power/off", HTTP_POST, api_control, (void *)&shutdown},
@@ -690,6 +744,7 @@ esp_err_t network_start(bridge_control_fn control)
         ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_APSTA), TAG, "select setup mode");
         ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &wifi), TAG, "configure setup AP");
     } else {
+        load_handoff();
         memcpy(wifi.sta.ssid, config.ssid, sizeof(wifi.sta.ssid));
         memcpy(wifi.sta.password, config.password, sizeof(config.password));
         wifi.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
