@@ -7,13 +7,32 @@
 :root { color-scheme:light dark; font:16px system-ui,sans-serif; }
 body { max-width:44rem; margin:0 auto; padding:clamp(1rem,4vw,2.5rem); }
 h1 { margin-top:0; } section,details { border:1px solid #8a8a8a; border-radius:.7rem; padding:1rem; margin:1rem 0; }
+[hidden] { display:none !important; }
 form,.actions { display:flex; flex-wrap:wrap; gap:.65rem; align-items:end; } label { display:grid; gap:.3rem; flex:1 1 12rem; }
-input,button { font:inherit; padding:.6rem; border:1px solid #777; border-radius:.35rem; min-width:0; }
+input,button,select { font:inherit; padding:.6rem; border:1px solid #777; border-radius:.35rem; min-width:0; }
 button { cursor:pointer; } .primary { background:#165f9a; color:white; border-color:#165f9a; }
 output { display:block; overflow-wrap:anywhere; padding:.5rem 0; } summary { cursor:pointer; } details form { margin-top:1rem; }
 </style>
 <h1>Wii Bridge</h1>
-<section aria-label="Authentication">
+<section id="setup" aria-label="Wi-Fi setup" hidden>
+<h2>Connect to Wi-Fi</h2>
+<button class="primary" id="begin">Start setup</button>
+<output id="setup-note" aria-live="polite"></output>
+<form id="setup-form" hidden>
+<label>Nearby 2.4 GHz networks<select id="networks"><option value="">Enter a network name manually</option></select></label>
+<button id="scan" type="button">Scan again</button>
+<label>Network name<input id="setup-ssid" maxlength="32" required></label>
+<label>Wi-Fi password<input id="setup-password" type="password" autocomplete="new-password" minlength="8" maxlength="63" required></label>
+<button class="primary" id="join">Test connection</button>
+</form>
+<div id="setup-finish" hidden>
+<p>Save this token for the web controls and Home Assistant.</p>
+<label>API token<input id="setup-token" type="text" readonly></label>
+<p>Bridge address <a id="bridge-address"></a></p>
+<button class="primary" id="finish">Finish setup and restart</button>
+</div>
+</section>
+<section id="authentication" aria-label="Authentication" hidden>
 <form id="auth">
 <label>API token<input id="token" type="password" maxlength="32" autocomplete="off" required></label>
 <button class="primary">Connect</button>
@@ -51,6 +70,143 @@ output { display:block; overflow-wrap:anywhere; padding:.5rem 0; } summary { cur
 <script>
 'use strict';
 const el = id => document.getElementById(id);
+let setupKey = '';
+let setupTimer;
+let hasScanned = false;
+let checking = false;
+let bridgeUrl;
+const setupNote = text => { el('setup-note').textContent = text; };
+
+async function setupRequest(path, {method = 'GET', body} = {}) {
+  const headers = setupKey ? {Authorization:'Bearer ' + setupKey} : {};
+  if (body) headers['Content-Type'] = 'application/json';
+  const response = await fetch(path, {method, body, headers, cache:'no-store'});
+  const result = await response.json();
+  if (!response.ok) {
+    const error = new Error(result.error || 'Setup request failed');
+    error.status = response.status;
+    throw error;
+  }
+  return result;
+}
+
+function storeSetupKey(key) {
+  setupKey = key;
+  try { sessionStorage.setItem('wii-bridge-setup', key); } catch (_) {}
+}
+
+async function scanNetworks() {
+  const list = el('networks');
+  const button = el('scan');
+  button.disabled = true;
+  setupNote('Scanning for Wi-Fi networks…');
+  try {
+    const networks = await setupRequest('/api/setup/scan', {method:'POST'});
+    list.replaceChildren(new Option('Enter a network name manually', ''));
+    for (const network of networks) {
+      const option = new Option(network.ssid + ' · ' + network.rssi + ' dBm' +
+        (network.supported ? '' : ' · unsupported security'), network.ssid);
+      option.disabled = !network.supported;
+      list.append(option);
+    }
+    setupNote(networks.length ? 'Choose a network or enter its name.' : 'Enter your network name manually.');
+  } catch (error) {
+    setupNote(error.message);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+async function refreshSetup() {
+  if (checking || !setupKey) return;
+  checking = true;
+  try {
+    const s = await setupRequest('/api/setup/session');
+    if (!s.confirmed) {
+      setupNote('Briefly press BOOT on the ESP32. Leave the board powered on.');
+      return;
+    }
+    el('setup-form').hidden = s.stage === 'connected';
+    el('setup-finish').hidden = s.stage !== 'connected';
+    el('join').disabled = s.stage === 'joining';
+    if (s.stage === 'connected') {
+      bridgeUrl = 'http://' + s.ip + '/';
+      el('bridge-address').textContent = bridgeUrl;
+      el('bridge-address').href = bridgeUrl;
+      el('setup-token').value = s.token;
+      setupNote('Wi-Fi connected. Keep the address and token, then finish setup.');
+    } else if (s.stage === 'failed') {
+      setupNote('Could not join Wi-Fi' + (s.reason ? ' (reason ' + s.reason + ')' : '') +
+        '. Check the password and try again.');
+    } else if (s.stage === 'joining') {
+      setupNote('Testing your Wi-Fi. If the setup network drops briefly, reconnect to it.');
+    } else if (!hasScanned) {
+      hasScanned = true;
+      await scanNetworks();
+    }
+  } catch (error) {
+    if (error.status === 403) {
+      storeSetupKey('');
+      hasScanned = false;
+      clearInterval(setupTimer);
+      el('begin').hidden = false;
+      el('setup-form').hidden = true;
+      el('setup-finish').hidden = true;
+    }
+    setupNote(error.message);
+  } finally {
+    checking = false;
+  }
+}
+
+function resumeSetup() {
+  el('begin').hidden = true;
+  clearInterval(setupTimer);
+  refreshSetup();
+  setupTimer = setInterval(refreshSetup, 1200);
+}
+
+el('begin').onclick = async () => {
+  el('begin').disabled = true;
+  try {
+    const claim = await setupRequest('/api/setup/session', {method:'POST'});
+    storeSetupKey(claim.key);
+    resumeSetup();
+  } catch (error) { setupNote(error.message); }
+  finally { el('begin').disabled = false; }
+};
+el('networks').onchange = event => {
+  if (event.target.value) el('setup-ssid').value = event.target.value;
+};
+el('scan').onclick = scanNetworks;
+el('setup-token').onclick = () => el('setup-token').select();
+el('setup-form').onsubmit = async event => {
+  event.preventDefault();
+  el('join').disabled = true;
+  try {
+    await setupRequest('/api/wifi', {method:'POST',
+      body:JSON.stringify({ssid:el('setup-ssid').value,password:el('setup-password').value})});
+    el('setup-password').value = '';
+    refreshSetup();
+  } catch (error) { el('join').disabled = false; setupNote(error.message); }
+};
+el('finish').onclick = async () => {
+  el('finish').disabled = true;
+  try {
+    await setupRequest('/api/setup/finish', {method:'POST'});
+    clearInterval(setupTimer);
+    storeSetupKey('');
+    setupNote('Setup saved. Rejoin your home Wi-Fi, then open ' + bridgeUrl);
+  } catch (error) { el('finish').disabled = false; setupNote(error.message); }
+};
+setupRequest('/api/setup').then(info => {
+  el('setup').hidden = !info.setup;
+  el('authentication').hidden = info.setup;
+  if (info.setup) {
+    try { setupKey = sessionStorage.getItem('wii-bridge-setup') || ''; } catch (_) {}
+    if (setupKey) resumeSetup();
+  }
+}).catch(() => { el('authentication').hidden = false; });
 let token = '';
 let timer;
 async function request(path, body, headers = {}, method = 'POST') {

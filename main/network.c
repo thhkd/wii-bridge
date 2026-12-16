@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: MIT
 #include "network.h"
 
+#include <stdatomic.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "cJSON.h"
+#include "driver/gpio.h"
+#include "freertos/FreeRTOS.h"
 #include "esp_app_desc.h"
 #include "esp_check.h"
 #include "esp_event.h"
@@ -38,6 +42,18 @@ static esp_netif_t *station;
 static esp_timer_handle_t reboot_timer;
 static esp_timer_handle_t retry_timer;
 static bool setup_mode;
+static const char initial_ap_password[] = "12345678";
+static const char *ap_password;
+static esp_timer_handle_t setup_button_timer;
+static portMUX_TYPE setup_lock = portMUX_INITIALIZER_UNLOCKED;
+static int64_t setup_deadline;
+static bool setup_confirmed;
+static char setup_key[33];
+static struct wifi_credentials trial_credentials;
+static int64_t trial_deadline;
+enum trial_state { TRIAL_NONE, TRIAL_JOINING, TRIAL_CONNECTED, TRIAL_FAILED };
+static atomic_int trial_state;
+static atomic_uint trial_reason;
 static bool ready;
 static bool restarting;
 static char ap_name[24];
@@ -93,6 +109,17 @@ static void retry_wifi(void *arg)
 static void network_event(void *arg, esp_event_base_t base, int32_t id, void *event)
 {
     (void)arg;
+    if (setup_mode && base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        const wifi_event_sta_disconnected_t *disconnect = event;
+        atomic_store(&trial_reason, disconnect->reason);
+        if (atomic_load(&trial_state) != TRIAL_NONE) {
+            atomic_store(&trial_state, TRIAL_FAILED);
+        }
+        return;
+    }
+    if (setup_mode && base == WIFI_EVENT) {
+        return;
+    }
     if (base == WIFI_EVENT && (id == WIFI_EVENT_STA_START || id == WIFI_EVENT_STA_DISCONNECTED)) {
         if (id == WIFI_EVENT_STA_DISCONNECTED) {
             const wifi_event_sta_disconnected_t *disconnect = event;
@@ -103,6 +130,10 @@ static void network_event(void *arg, esp_event_base_t base, int32_t id, void *ev
         }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *ip = event;
+        if (setup_mode) {
+            int joining = TRIAL_JOINING;
+            atomic_compare_exchange_strong(&trial_state, &joining, TRIAL_CONNECTED);
+        }
         ESP_LOGI(TAG, "Web controls at http://" IPSTR, IP2STR(&ip->ip_info.ip));
     }
 }
@@ -115,21 +146,178 @@ static esp_err_t json(httpd_req_t *req, const char *status, const char *body)
     return httpd_resp_sendstr(req, body);
 }
 
-static bool authorized(httpd_req_t *req)
+static bool authorized_key(httpd_req_t *req, const char key[33])
 {
     char supplied[sizeof(bearer_prefix) + sizeof(secrets.token)];
     if (httpd_req_get_hdr_value_str(req, "Authorization", supplied, sizeof(supplied)) != ESP_OK ||
-        strlen(supplied) != strlen(bearer_prefix) + 32) {
+        strlen(supplied) != sizeof(bearer_prefix) - 1 + 32) {
         return false;
     }
     unsigned mismatch = 0;
-    for (size_t i = 0; i < strlen(bearer_prefix); ++i) {
+    for (size_t i = 0; i < sizeof(bearer_prefix) - 1; ++i) {
         mismatch |= supplied[i] ^ bearer_prefix[i];
     }
     for (size_t i = 0; i < 32; ++i) {
-        mismatch |= supplied[strlen(bearer_prefix) + i] ^ secrets.token[i];
+        mismatch |= supplied[sizeof(bearer_prefix) - 1 + i] ^ key[i];
     }
     return mismatch == 0;
+}
+
+static bool authorized(httpd_req_t *req)
+{
+    return authorized_key(req, secrets.token);
+}
+
+static void sample_setup_button(void *arg)
+{
+    (void)arg;
+    static int previous = 1;
+    static int stable = 1;
+    int level = gpio_get_level(GPIO_NUM_0);
+    if (level == previous && level != stable) {
+        stable = level;
+        if (!level) {
+            int64_t now = esp_timer_get_time();
+            portENTER_CRITICAL(&setup_lock);
+            if (setup_deadline > now && !setup_confirmed) {
+                setup_confirmed = true;
+                setup_deadline = now + INT64_C(300000000);
+            }
+            portEXIT_CRITICAL(&setup_lock);
+        }
+    }
+    previous = level;
+}
+
+static bool setup_session(httpd_req_t *req, bool require_confirmation)
+{
+    if (!setup_mode || !authorized_key(req, setup_key)) {
+        return false;
+    }
+    int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&setup_lock);
+    bool available = setup_deadline > now && (!require_confirmation || setup_confirmed);
+    portEXIT_CRITICAL(&setup_lock);
+    return available;
+}
+
+static esp_err_t api_setup_info(httpd_req_t *req)
+{
+    return json(req, "200 OK", setup_mode ? "{\"setup\":true}" : "{\"setup\":false}");
+}
+
+static esp_err_t api_claim(httpd_req_t *req)
+{
+    if (!setup_mode) {
+        return json(req, "404 Not Found", "{\"error\":\"setup mode is inactive\"}");
+    }
+    const int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&setup_lock);
+    bool occupied = setup_deadline > now;
+    if (!occupied) {
+        setup_confirmed = false;
+        setup_deadline = 0;
+    }
+    portEXIT_CRITICAL(&setup_lock);
+    if (occupied) {
+        return json(req, "409 Conflict", "{\"error\":\"A setup session is already active. Continue in the original tab or wait for it to expire.\"}");
+    }
+    if (atomic_exchange(&trial_state, TRIAL_NONE) != TRIAL_NONE) {
+        esp_wifi_disconnect();
+    }
+    atomic_store(&trial_reason, 0);
+    random_hex(setup_key, 32);
+    portENTER_CRITICAL(&setup_lock);
+    setup_deadline = esp_timer_get_time() + INT64_C(45000000);
+    portEXIT_CRITICAL(&setup_lock);
+    char body[56];
+    snprintf(body, sizeof(body), "{\"key\":\"%s\"}", setup_key);
+    return json(req, "201 Created", body);
+}
+
+static esp_err_t api_claim_status(httpd_req_t *req)
+{
+    if (!setup_session(req, false)) {
+        return json(req, "403 Forbidden", "{\"error\":\"Setup session expired. Start setup again.\"}");
+    }
+    if (!setup_session(req, true)) {
+        return json(req, "200 OK", "{\"confirmed\":false}");
+    }
+    int stage = atomic_load(&trial_state);
+    if (stage == TRIAL_JOINING && esp_timer_get_time() >= trial_deadline) {
+        esp_wifi_disconnect();
+        atomic_store(&trial_state, TRIAL_FAILED);
+        stage = TRIAL_FAILED;
+    }
+    static const char *const stages[] = {"ready", "joining", "connected", "failed"};
+    char body[224];
+    esp_netif_ip_info_t ip = {0};
+    if (stage == TRIAL_CONNECTED) {
+        esp_netif_get_ip_info(station, &ip);
+    }
+    snprintf(body, sizeof(body), "{\"confirmed\":true,\"stage\":\"%s\",\"ip\":\"" IPSTR
+             "\",\"reason\":%u,\"token\":\"%s\"}", stages[stage], IP2STR(&ip.ip),
+             atomic_load(&trial_reason), stage == TRIAL_CONNECTED ? secrets.token : "");
+    return json(req, "200 OK", body);
+}
+
+static esp_err_t api_scan(httpd_req_t *req)
+{
+    if (!setup_session(req, true)) {
+        return json(req, "403 Forbidden", "{\"error\":\"Confirm setup with the BOOT button first\"}");
+    }
+    if (atomic_load(&trial_state) == TRIAL_JOINING) {
+        return json(req, "409 Conflict", "{\"error\":\"Wait for the Wi-Fi connection test\"}");
+    }
+    const wifi_scan_config_t scan = {.scan_time.active = {.min = 25, .max = 85}};
+    if (esp_wifi_scan_start(&scan, true) != ESP_OK) {
+        return json(req, "503 Service Unavailable", "{\"error\":\"Wi-Fi scan failed. You can enter the network name manually.\"}");
+    }
+
+    enum { MAX_ACCESS_POINTS = 32 };
+    wifi_ap_record_t *records = calloc(MAX_ACCESS_POINTS, sizeof(*records));
+    uint16_t count = MAX_ACCESS_POINTS;
+    if (!records || esp_wifi_scan_get_ap_records(&count, records) != ESP_OK) {
+        free(records);
+        esp_wifi_clear_ap_list();
+        return json(req, "503 Service Unavailable", "{\"error\":\"Could not read scanned networks\"}");
+    }
+    cJSON *list = cJSON_CreateArray();
+    for (size_t i = 0; list && i < count; ++i) {
+        const wifi_ap_record_t *ap = &records[i];
+        if (!ap->ssid[0]) {
+            continue;
+        }
+        bool duplicate = false;
+        for (size_t j = 0; j < i; ++j) {
+            if (!memcmp(records[j].ssid, ap->ssid, sizeof(ap->ssid)) &&
+                records[j].authmode == ap->authmode) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            continue;
+        }
+        cJSON *entry = cJSON_CreateObject();
+        if (!entry || !cJSON_AddStringToObject(entry, "ssid", (const char *)ap->ssid) ||
+            !cJSON_AddNumberToObject(entry, "rssi", ap->rssi) ||
+            !cJSON_AddBoolToObject(entry, "supported", ap->authmode == WIFI_AUTH_WPA2_PSK ||
+                ap->authmode == WIFI_AUTH_WPA_WPA2_PSK || ap->authmode == WIFI_AUTH_WPA2_WPA3_PSK) ||
+            !cJSON_AddItemToArray(list, entry)) {
+            cJSON_Delete(entry);
+            break;
+        }
+    }
+    free(records);
+    char *body = list ? cJSON_PrintUnformatted(list) : NULL;
+    cJSON_Delete(list);
+    if (!body) {
+        return json(req, "503 Service Unavailable", "{\"error\":\"Could not format scanned networks\"}");
+    }
+    esp_err_t result = json(req, "200 OK", body);
+    cJSON_free(body);
+    return result;
 }
 
 static esp_err_t index_page(httpd_req_t *req)
@@ -197,9 +385,30 @@ static esp_err_t api_reboot(httpd_req_t *req)
     return restart_response(req);
 }
 
+static esp_err_t save_wifi(httpd_req_t *req, const struct wifi_credentials *config)
+{
+    if (nvs_set_blob(network_storage, "wifi_v1", config, sizeof(*config)) != ESP_OK ||
+        nvs_set_u8(network_storage, "setup_once", 0) != ESP_OK ||
+        nvs_commit(network_storage) != ESP_OK) {
+        return json(req, "500 Internal Server Error", "{\"error\":\"could not save Wi-Fi settings\"}");
+    }
+    return restart_response(req);
+}
+
+static esp_err_t api_finish_setup(httpd_req_t *req)
+{
+    if (!setup_session(req, true)) {
+        return json(req, "403 Forbidden", "{\"error\":\"Confirm setup with the BOOT button first\"}");
+    }
+    if (atomic_load(&trial_state) != TRIAL_CONNECTED || restarting) {
+        return json(req, "409 Conflict", "{\"error\":\"The bridge must finish joining your Wi-Fi first\"}");
+    }
+    return save_wifi(req, &trial_credentials);
+}
+
 static esp_err_t api_wifi(httpd_req_t *req)
 {
-    if (!authorized(req)) {
+    if (setup_mode ? !setup_session(req, true) : !authorized(req)) {
         return json(req, "401 Unauthorized", "{\"error\":\"authorization required\"}");
     }
     if (restarting || req->content_len == 0 || req->content_len > 768) {
@@ -232,12 +441,30 @@ static esp_err_t api_wifi(httpd_req_t *req)
     strcpy(config.ssid, ssid->valuestring);
     strcpy(config.password, password->valuestring);
     cJSON_Delete(object);
-    if (nvs_set_blob(network_storage, "wifi_v1", &config, sizeof(config)) != ESP_OK ||
-        nvs_set_u8(network_storage, "setup_once", 0) != ESP_OK ||
-        nvs_commit(network_storage) != ESP_OK) {
-        return json(req, "500 Internal Server Error", "{\"error\":\"could not save Wi-Fi settings\"}");
+    if (!setup_mode) {
+        return save_wifi(req, &config);
     }
-    return restart_response(req);
+    int stage = atomic_load(&trial_state);
+    if (stage == TRIAL_JOINING || stage == TRIAL_CONNECTED) {
+        return json(req, "409 Conflict", "{\"error\":\"The bridge is already testing Wi-Fi\"}");
+    }
+    wifi_config_t wifi = {0};
+    memcpy(wifi.sta.ssid, config.ssid, sizeof(wifi.sta.ssid));
+    memcpy(wifi.sta.password, config.password, sizeof(config.password));
+    wifi.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
+    wifi.sta.pmf_cfg.capable = true;
+    if (esp_wifi_set_config(WIFI_IF_STA, &wifi) != ESP_OK) {
+        return json(req, "500 Internal Server Error", "{\"error\":\"could not start the Wi-Fi test\"}");
+    }
+    trial_credentials = config;
+    trial_deadline = esp_timer_get_time() + INT64_C(30000000);
+    atomic_store(&trial_reason, 0);
+    atomic_store(&trial_state, TRIAL_JOINING);
+    if (esp_wifi_connect() != ESP_OK) {
+        atomic_store(&trial_state, TRIAL_FAILED);
+        return json(req, "503 Service Unavailable", "{\"error\":\"could not join Wi-Fi. Try again.\"}");
+    }
+    return json(req, "202 Accepted", "{\"joining\":true}");
 }
 
 static esp_err_t api_update(httpd_req_t *req)
@@ -294,6 +521,11 @@ static esp_err_t start_server(void)
     static const enum bridge_action shutdown = BRIDGE_SHUTDOWN, pair = BRIDGE_PAIR, unpair = BRIDGE_UNPAIR;
     const httpd_uri_t routes[] = {
         {"/", HTTP_GET, index_page, NULL},
+        {"/api/setup", HTTP_GET, api_setup_info, NULL},
+        {"/api/setup/session", HTTP_POST, api_claim, NULL},
+        {"/api/setup/session", HTTP_GET, api_claim_status, NULL},
+        {"/api/setup/scan", HTTP_POST, api_scan, NULL},
+        {"/api/setup/finish", HTTP_POST, api_finish_setup, NULL},
         {"/api/status", HTTP_GET, api_control, (void *)&status},
         {"/api/power/on", HTTP_POST, api_control, (void *)&wake},
         {"/api/power/off", HTTP_POST, api_control, (void *)&shutdown},
@@ -353,6 +585,7 @@ esp_err_t network_start(bridge_control_fn control)
     uint8_t force_setup = 0;
     nvs_get_u8(network_storage, "setup_once", &force_setup);
     setup_mode = !configured || force_setup;
+    ap_password = configured || force_setup ? secrets.setup_password : initial_ap_password;
     uint8_t mac[6];
     ESP_RETURN_ON_ERROR(esp_read_mac(mac, ESP_MAC_WIFI_SOFTAP), TAG, "read AP address");
     snprintf(ap_name, sizeof(ap_name), "Wii-Bridge-%02X%02X", mac[4], mac[5]);
@@ -360,11 +593,19 @@ esp_err_t network_start(bridge_control_fn control)
     wifi_config_t wifi = {0};
     if (setup_mode) {
         strcpy((char *)wifi.ap.ssid, ap_name);
-        strcpy((char *)wifi.ap.password, secrets.setup_password);
+        strcpy((char *)wifi.ap.password, ap_password);
         wifi.ap.channel = 1;
         wifi.ap.authmode = WIFI_AUTH_WPA2_PSK;
         wifi.ap.max_connection = 2;
-        ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_AP), TAG, "select setup mode");
+        const gpio_config_t button = {
+            .pin_bit_mask = 1ULL << GPIO_NUM_0, .mode = GPIO_MODE_INPUT,
+            .pull_up_en = GPIO_PULLUP_ENABLE,
+        };
+        ESP_RETURN_ON_ERROR(gpio_config(&button), TAG, "configure BOOT button");
+        const esp_timer_create_args_t setup_args = {.callback = sample_setup_button, .name = "setup_button"};
+        ESP_RETURN_ON_ERROR(esp_timer_create(&setup_args, &setup_button_timer), TAG, "create BOOT timer");
+        ESP_RETURN_ON_ERROR(esp_timer_start_periodic(setup_button_timer, 20000), TAG, "watch BOOT button");
+        ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_APSTA), TAG, "select setup mode");
         ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &wifi), TAG, "configure setup AP");
     } else {
         memcpy(wifi.sta.ssid, config.ssid, sizeof(wifi.sta.ssid));
@@ -378,7 +619,7 @@ esp_err_t network_start(bridge_control_fn control)
     ESP_RETURN_ON_ERROR(start_server(), TAG, "start web controls");
     ready = true;
     if (setup_mode) {
-        ESP_LOGI(TAG, "Setup Wi-Fi is available. Type wifi locally to view the setup credentials");
+        ESP_LOGI(TAG, "Setup Wi-Fi %s is available at http://192.168.4.1/", ap_name);
     }
     return ESP_OK;
 }
@@ -391,7 +632,7 @@ void network_show_setup(void)
     }
     if (setup_mode) {
         printf("Setup SSID: %s\nSetup password: %s\nSetup page: http://192.168.4.1/\n",
-               ap_name, secrets.setup_password);
+               ap_name, ap_password);
     } else {
         esp_netif_ip_info_t ip = {0};
         esp_netif_get_ip_info(station, &ip);
