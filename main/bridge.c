@@ -14,6 +14,7 @@
 #include "nvs_flash.h"
 
 #include "hid.h"
+#include "sdp.h"
 
 enum {
     HCI_COMMAND = 1,
@@ -62,6 +63,7 @@ struct bond {
 };
 
 static const char *TAG = "wii";
+static const char *BOND_KEY = "console_v2";
 static QueueHandle_t incoming;
 static QueueHandle_t commands;
 static QueueHandle_t acl_output;
@@ -79,6 +81,8 @@ static struct bond candidate;
 static bool has_bond;
 static bool got_key;
 static bool authenticated;
+static bool sync_auth_requested;
+static bool sync_bond_saved;
 static bool power_sent;
 static bool force_auth;
 static bool probe;
@@ -258,18 +262,20 @@ static void send_power_disconnect(void)
 
 static void save_bond_if_complete(void)
 {
-    if (operation != SYNC_LINK || !authenticated || !got_key) {
+    if (operation != SYNC_LINK || sync_bond_saved || !authenticated ||
+        !got_key || !hid_session_started()) {
         return;
     }
 
-    esp_err_t result = nvs_set_blob(storage, "console_v1", &candidate, sizeof(candidate));
+    esp_err_t result = nvs_set_blob(storage, BOND_KEY, &candidate, sizeof(candidate));
     if (result == ESP_OK) {
         result = nvs_commit(storage);
     }
     if (result == ESP_OK) {
         saved = candidate;
         has_bond = true;
-        ESP_LOGI(TAG, "Wii bond stored. Allowing several seconds for Wii-side synchronization");
+        sync_bond_saved = true;
+        ESP_LOGI(TAG, "Wii bond stored after HID initialization");
         state(SYNC_LINK, 8000);
     } else {
         ESP_LOGE(TAG, "Could not persist Wii bond: %s", esp_err_to_name(result));
@@ -295,6 +301,8 @@ static void handle_connection_request(const uint8_t *p)
     memcpy(candidate.address, p, ADDRESS_SIZE);
     got_key = false;
     authenticated = false;
+    sync_auth_requested = false;
+    sync_bond_saved = false;
     parameters[6] = 1; // Accept as peripheral for the console-initiated page.
     ESP_LOGI(TAG, "Accepting Wii synchronization connection");
     if (queue_command(ACCEPT_CONNECTION, parameters, sizeof(parameters))) {
@@ -327,9 +335,9 @@ static void handle_connection_complete(const uint8_t *p)
     if (!same_address(p + 3, expected) || p[9] != 1) {
         ESP_LOGW(TAG, "Unexpected ACL peer");
         end_link(NORMAL_REASON);
-    } else if (operation == SYNC_LINK || force_auth) {
+    } else if (operation == PAGE_POWER && force_auth) {
         request_auth();
-    } else {
+    } else if (operation == PAGE_POWER) {
         // Match the observed Wii Remote sequence: no HID, no extra authentication round trip.
         send_power_disconnect();
     }
@@ -400,8 +408,9 @@ static void handle_disconnection(const uint8_t *p)
     if (power_sent) {
         ESP_LOGI(TAG, "Power transaction finished at HCI; observe the Wii LED");
     }
-    if (operation == SYNC_LINK && !has_bond) {
-        ESP_LOGW(TAG, "Pairing ended without a stored bond");
+    if (operation == SYNC_LINK && !sync_bond_saved) {
+        ESP_LOGW(TAG, "Sync ended before bond verification (auth=%u, key=%u, HID=%u)",
+                 authenticated, got_key, hid_session_started());
     }
     power_sent = false;
     handle = NO_HANDLE;
@@ -414,7 +423,7 @@ static void handle_disconnection(const uint8_t *p)
 
 static void send_acl(uint16_t cid, const uint8_t *data, size_t length)
 {
-    if (length > 54 || handle == NO_HANDLE) {
+    if (length > SDP_MAX_RESPONSE || handle == NO_HANDLE) {
         return;
     }
     struct command packet = {.length = length + 9, .data = {HCI_ACL}};
@@ -424,7 +433,7 @@ static void send_acl(uint16_t cid, const uint8_t *data, size_t length)
     write16(packet.data + 7, cid);
     memcpy(packet.data + 9, data, length);
     if (xQueueSend(acl_output, &packet, 0) != pdTRUE) {
-        ESP_LOGW(TAG, "HID transmit queue full");
+        ESP_LOGW(TAG, "L2CAP transmit queue full");
     }
 }
 
@@ -457,6 +466,11 @@ static void handle_acl(const struct packet *packet)
     if (acl_used == acl_expected) {
         hid_receive(read16(acl_reassembly + 2), acl_reassembly + 4, acl_used - 4, send_acl);
         acl_used = 0;
+        if (hid_control_ready() && !sync_auth_requested && !authenticated) {
+            sync_auth_requested = true;
+            request_auth();
+        }
+        save_bond_if_complete();
     }
 }
 
@@ -542,10 +556,13 @@ static void handle_event(const struct packet *packet)
 static void forget_bond(void)
 {
     esp_err_t result = nvs_erase_key(storage, "console_v1");
-    if (result == ESP_OK) {
-        result = nvs_commit(storage);
+    if (result == ESP_OK || result == ESP_ERR_NVS_NOT_FOUND) {
+        result = nvs_erase_key(storage, BOND_KEY);
     }
     if (result == ESP_OK || result == ESP_ERR_NVS_NOT_FOUND) {
+        result = nvs_commit(storage);
+    }
+    if (result == ESP_OK) {
         memset(&saved, 0, sizeof(saved));
         memset(&candidate, 0, sizeof(candidate));
         has_bond = false;
@@ -606,6 +623,10 @@ static void check_timeout(void)
         }
         ESP_LOGI(TAG, "Sync window expired");
     } else if ((operation == SYNC_LINK || operation == PAGE_POWER) && handle != NO_HANDLE) {
+        if (operation == SYNC_LINK && !sync_bond_saved) {
+            ESP_LOGW(TAG, "Sync timed out (auth=%u, key=%u, HID=%u)",
+                     authenticated, got_key, hid_session_started());
+        }
         ESP_LOGI(TAG, "Link window ended; releasing ACL without a power request");
         end_link(NORMAL_REASON);
     } else {
@@ -626,7 +647,7 @@ void app_main(void)
     storage_ready = result == ESP_OK;
     if (storage_ready) {
         size_t bytes = sizeof(saved);
-        result = nvs_get_blob(storage, "console_v1", &saved, &bytes);
+        result = nvs_get_blob(storage, BOND_KEY, &saved, &bytes);
         has_bond = result == ESP_OK && bytes == sizeof(saved);
         if (!has_bond && result != ESP_ERR_NVS_NOT_FOUND) {
             ESP_LOGW(TAG, "Stored bond unavailable: %s, size %u", esp_err_to_name(result),

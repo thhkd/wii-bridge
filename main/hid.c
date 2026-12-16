@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 #include "hid.h"
 
+#include "sdp.h"
+
 #include <stdbool.h>
 #include <string.h>
 
@@ -8,8 +10,9 @@
 
 enum {
     SIGNALING = 1,
-    CONTROL = 0x40,
-    INTERRUPT = 0x41,
+    SDP = 0x40,
+    CONTROL = 0x41,
+    INTERRUPT = 0x42,
 };
 
 struct channel {
@@ -18,7 +21,8 @@ struct channel {
     bool peer_configured;
 };
 
-static struct channel channels[2];
+static struct channel channels[3];
+static bool session_started;
 static uint8_t next_identifier;
 static uint8_t leds;
 
@@ -38,6 +42,23 @@ void hid_reset(void)
     memset(channels, 0, sizeof(channels));
     next_identifier = 0;
     leds = 0;
+    session_started = false;
+}
+
+static bool channel_ready(uint16_t cid)
+{
+    const struct channel *channel = &channels[cid - SDP];
+    return channel->peer && channel->local_configured && channel->peer_configured;
+}
+
+bool hid_control_ready(void)
+{
+    return channel_ready(CONTROL);
+}
+
+bool hid_session_started(void)
+{
+    return session_started;
 }
 
 static void signal(hid_send_fn send, uint8_t code, uint8_t id,
@@ -60,15 +81,15 @@ static void receive_signal(hid_send_fn send, uint8_t code, uint8_t id,
         }
         uint16_t psm = read16(body);
         uint16_t peer = read16(body + 2);
-        uint16_t local = psm == 0x11 ? CONTROL : psm == 0x13 ? INTERRUPT : 0;
-        if (!local || peer < 0x40 || channels[local - CONTROL].peer) {
+        uint16_t local = psm == 0x01 ? SDP : psm == 0x11 ? CONTROL : psm == 0x13 ? INTERRUPT : 0;
+        if (!local || peer < 0x40 || channels[local - SDP].peer) {
             write16(reply + 2, peer);
             write16(reply + 4, local ? 0x04 : 0x02);
             signal(send, 0x03, id, reply, 8);
             return;
         }
-        channels[local - CONTROL].peer = peer;
-        ESP_LOGI("hid", "Opened Wii HID PSM 0x%02x", psm);
+        channels[local - SDP].peer = peer;
+        ESP_LOGI("hid", "Accepted L2CAP PSM 0x%02x", psm);
         write16(reply, local);
         write16(reply + 2, peer);
         signal(send, 0x03, id, reply, 8);
@@ -86,10 +107,10 @@ static void receive_signal(hid_send_fn send, uint8_t code, uint8_t id,
             return;
         }
         uint16_t local = read16(body);
-        if (local < CONTROL || local > INTERRUPT || !channels[local - CONTROL].peer) {
+        if (local < SDP || local > INTERRUPT || !channels[local - SDP].peer) {
             return;
         }
-        struct channel *channel = &channels[local - CONTROL];
+        struct channel *channel = &channels[local - SDP];
         uint16_t flags = read16(body + 2) & 1;
         write16(reply, channel->peer);
         write16(reply + 2, flags);
@@ -102,9 +123,9 @@ static void receive_signal(hid_send_fn send, uint8_t code, uint8_t id,
             return;
         }
         uint16_t local = read16(body);
-        if (local >= CONTROL && local <= INTERRUPT &&
+        if (local >= SDP && local <= INTERRUPT &&
             read16(body + 2) == 0 && read16(body + 4) == 0) {
-            channels[local - CONTROL].local_configured = true;
+            channels[local - SDP].local_configured = true;
         }
         return;
     }
@@ -113,10 +134,10 @@ static void receive_signal(hid_send_fn send, uint8_t code, uint8_t id,
             return;
         }
         uint16_t local = read16(body);
-        if (local >= CONTROL && local <= INTERRUPT &&
-            channels[local - CONTROL].peer == read16(body + 2)) {
+        if (local >= SDP && local <= INTERRUPT &&
+            channels[local - SDP].peer == read16(body + 2)) {
             signal(send, 0x07, id, body, 4);
-            channels[local - CONTROL] = (struct channel){0};
+            channels[local - SDP] = (struct channel){0};
         }
         return;
     }
@@ -150,19 +171,33 @@ void hid_receive(uint16_t cid, const uint8_t *data, size_t length, hid_send_fn s
         return;
     }
 
-    const struct channel *interrupt = &channels[INTERRUPT - CONTROL];
+    if (cid == SDP && channel_ready(SDP)) {
+        uint8_t reply[SDP_MAX_RESPONSE];
+        size_t size = sdp_respond(data, length, reply);
+        if (size) {
+            ESP_LOGI("hid", "SDP request 0x%02x, response 0x%02x", data[0], reply[0]);
+            send(channels[0].peer, reply, size);
+        }
+        return;
+    }
+
+    const struct channel *interrupt = &channels[INTERRUPT - SDP];
     if ((cid != CONTROL && cid != INTERRUPT) || length < 3 ||
         (data[0] != 0xa2 && data[0] != 0x52)) {
         return;
     }
-    if (data[0] == 0x52 && cid == CONTROL && channels[0].peer) {
+    if (data[0] == 0x52 && cid == CONTROL && channel_ready(CONTROL)) {
         const uint8_t handshake = 0;
-        send(channels[0].peer, &handshake, 1);
+        send(channels[CONTROL - SDP].peer, &handshake, 1);
     }
-    if (!interrupt->peer_configured || !interrupt->local_configured) {
+    if (!channel_ready(INTERRUPT)) {
         return;
     }
 
+    if (!session_started) {
+        ESP_LOGI("hid", "Wii HID session started with report 0x%02x", data[1]);
+        session_started = true;
+    }
     switch (data[1]) {
     case 0x11:
         leds = data[2] & 0xf0;

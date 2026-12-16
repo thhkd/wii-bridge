@@ -29,30 +29,33 @@ The monitor is 115200 baud. Type a command and press Enter. Exit the monitor wit
 
 ## Bluetooth sequence
 
-1. Open a short Classic inquiry/page scan window under the Wii Remote name and device class. During console SYNC, accept an inbound ACL from the Wii. The legacy PIN is the six binary bytes of the Wii's address in HCI wire order. A small HID/L2CAP responder handles the console's initial control and interrupt channels. The bridge stores its one console address and authenticated link key together in NVS. It keeps the stable hardware Bluetooth address and never prints the PIN or link key.
+1. Open a short Classic inquiry/page scan window under the Wii Remote name and device class. During console SYNC, accept an inbound ACL from the Wii. The console can discover the Wii Remote HID service over SDP before opening the control and interrupt channels. The legacy PIN is the six binary bytes of the Wii's address in HCI wire order. The bridge stores the console address and link key in NVS after authentication and the first HID output report on an initialized session. It keeps the stable hardware Bluetooth address and never prints the PIN or link key.
 2. For a power-button test, page the saved address directly and supply the saved key if the controller requests it. On ACL connection, send the HCI Disconnect command with reason `0x15` immediately. The published standby trace has no HID exchange. The local controller may report `0x16` in the completion event even though the requested peer-side reason was `0x15`. That completion confirms the Bluetooth link closed. Use the Wii's LED to determine the outcome.
 3. Test shutdown from an already-on console using the same transaction. Red standby and the interval after AC restoration may behave differently. An ACL connection alone does not identify the console's state. This build provides a single experimental power command.
 
-The HID responses cover synchronization diagnostics and a neutral controller report. Full controller emulation, SDP, motion data and extension support are outside this prototype. If the Wii refuses to complete sync, capture the logs before retrying. No Wi-Fi, REST, OTA or Home Assistant changes are included. Networking starts after a confirmed wireless wake.
+The HID responses cover synchronization diagnostics and a neutral controller report. Full controller emulation, motion data and extension support are outside this prototype. If the Wii refuses to complete sync, capture the logs before retrying. No Wi-Fi, REST, OTA or Home Assistant changes are included. Networking starts after a confirmed wireless wake.
 
 ## Hardware validation
 
 | Test | Status |
 |---|---|
-| Build with the specified ESP-IDF for 4 MB ESP32 | Passed |
-| Flash and serial boot | Passed on the ESP32-D0WD-V3. Esptool verified all three flash writes, and the firmware reported `Controller ready` at 115200 baud. |
-| Initial sync | Passed on the bridge side. The Wii initiated the ACL link, legacy authentication succeeded, and the bridge stored the bond in NVS. Wii-side retention still needs a wake or reauthentication check. |
+| Build with the specified ESP-IDF for 4 MB ESP32 | Passed for 0.1.0 and 0.1.1. |
+| Flash and serial boot | 0.1.0 passed on the ESP32-D0WD-V3. Esptool verified all three flash writes, and the firmware reported `Controller ready` at 115200 baud. |
+| Initial sync | 0.1.0 saved a key after Bluetooth authentication, before HID initialized. 0.1.1 adds a minimal HID SDP responder and requires HID initialization before storing a fresh bond. Console-side validation is pending. |
 | HCI power transaction | Passed twice at the controller. The bridge requested `0x15` and received successful local disconnect completion with reason `0x16`. A later page attempt returned HCI status `0x13` before any power request. |
-| Wake from red LED standby | LED result pending. Put the console into red standby using its front power button, then run `power` and watch for green. |
-| Shutdown | Pending. Run `power` from green and observe the transition to standby. If it remains green, record the HCI results. |
+| Wake from red LED standby | 0.1.0 did not wake the console. The Wii rejected the ACL connection with status `0x0f`, so the bridge never sent `0x15` on those attempts. With 0.1.1, pair again while the Wii is on, wait for `Wii bond stored after HID initialization`, then test from red standby. |
+| Shutdown | 0.1.0 did not shut down the running Wii. Retest after sync and standby wake are verified. |
 | Wake after complete AC loss and restoration | Pending. Unplug only once the console is in standby. Reconnect AC, let the red LED settle, then run `power` without resyncing. |
 | Bond survives ESP32 reboot | Pending. Reboot, check `status`, then repeat wake without resyncing. |
 | Physical Wii Remotes and repeated cycles | Pending. Check existing remotes and repeat at least five wake and shutdown cycles. |
+
+After flashing 0.1.1, run `pair` again. A 0.1.0 bond is ineligible for power commands because the old firmware wrote it before HID initialized. Shut down using the console's front power button for the red-standby test.
 
 If the Wii wakes, run `probe` from a fresh red standby as a control and record the LED result. A successful ordinary disconnect and a successful power disconnect may have the same initiator-side HCI status.
 
 ## References and license
 
+- [xwiimote console pairing notes](https://github.com/xwiimote/xwiimote/blob/master/doc/DEV_REMOTE) describe the Wii's SDP queries before HID setup.
 - [WiiBrew Wiimote](https://wiibrew.org/wiki/Wiimote) and [the power-button discussion and HCI trace](https://www.wiibrew.org/wiki/Talk:Wiimote#How_power_button_works) document the remote's protocols and the power sequence.
 - [MaxLiebe's Wii Gamepad Adapter](https://github.com/MaxLiebe/wii-gamepad-adapter) and [WiimoteAnything](https://github.com/MaxLiebe/wiimote-anything) (MIT) provide references for the console-side sync, identity, PIN and HID behavior. WiimoteAnything lists power-button behavior as unimplemented.
 - [Bluepad32](https://github.com/ricardoquesada/bluepad32) (Apache 2.0) builds on [BTstack](https://github.com/bluekitchen/btstack/blob/master/LICENSE), whose main license has noncommercial terms. Both were reviewed for stack architecture. The prototype uses [ESP-IDF Classic controller VHCI](https://docs.espressif.com/projects/esp-idf/en/v5.5.2/esp32/api-reference/bluetooth/controller_vhci.html) and [standard HCI Disconnect](https://www.bluetooth.com/wp-content/uploads/Files/Specification/HTML/Core_v7.0/out/en/host-controller-interface/host-controller-interface--hci--functional-specification.html).
