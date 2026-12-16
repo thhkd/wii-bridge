@@ -13,6 +13,8 @@ enum {
     SDP = 0x40,
     CONTROL = 0x41,
     INTERRUPT = 0x42,
+    EEPROM_SIZE = 0x1700,
+    READ_CHUNK = 16,
 };
 
 struct channel {
@@ -24,8 +26,21 @@ struct channel {
 
 static struct channel channels[3];
 static bool session_started;
+static bool controls_initialized;
+static bool continuous_reports;
+static uint8_t report_mode;
 static uint8_t next_identifier;
 static uint8_t leds;
+static uint16_t read_address;
+static uint16_t read_remaining;
+static int64_t next_report_us;
+
+// Default calibration blocks at 0x0000, 0x000b, 0x0016 and 0x0020.
+#define IR_CALIBRATION 0xa1, 0xaa, 0x8b, 0x99, 0xae, 0x9e, 0x78, 0x30, 0xa7, 0x74, 0xd3
+#define ACCEL_CALIBRATION 0x80, 0x80, 0x80, 0, 0x9a, 0x9a, 0x9a, 0, 0, 0xa3
+static const uint8_t calibration[] = {
+    IR_CALIBRATION, IR_CALIBRATION, ACCEL_CALIBRATION, ACCEL_CALIBRATION
+};
 
 static uint16_t read16(const uint8_t *p)
 {
@@ -44,6 +59,12 @@ void hid_reset(void)
     next_identifier = 0;
     leds = 0;
     session_started = false;
+    controls_initialized = false;
+    continuous_reports = false;
+    report_mode = 0x30;
+    next_report_us = 0;
+    read_address = 0;
+    read_remaining = 0;
 }
 
 static bool channel_ready(uint16_t cid)
@@ -93,8 +114,66 @@ bool hid_link_ready(void)
 void hid_send_neutral(hid_send_fn send)
 {
     if (hid_link_ready()) {
-        const uint8_t report[] = {0xa1, 0x30, 0, 0};
-        send(channels[INTERRUPT - SDP].peer, report, sizeof(report));
+        uint8_t report[19] = {0xa1, report_mode, 0, 0, 0x80, 0x80, 0x9a};
+        memset(report + 7, 0xff, 12); // No IR dots in the neutral pose.
+        size_t length = report_mode == 0x33 ? 19 : report_mode == 0x31 ? 7 : 4;
+        send(channels[INTERRUPT - SDP].peer, report, length);
+    }
+}
+
+bool hid_controls_initialized(void)
+{
+    return controls_initialized && !read_remaining;
+}
+
+static void memory_reply(uint8_t status, uint16_t address, hid_send_fn send)
+{
+    uint8_t packet[7 + READ_CHUNK] = {0xa1, 0x21, 0, 0, status, address >> 8, address};
+    if (!(status & 0x0f)) {
+        size_t count = (status >> 4) + 1;
+        for (size_t i = 0; i < count; ++i) {
+            size_t offset = address + i;
+            if (offset < sizeof(calibration)) {
+                packet[7 + i] = calibration[offset];
+            }
+        }
+    }
+    send(channels[INTERRUPT - SDP].peer, packet, sizeof(packet));
+}
+
+static void start_memory_read(const uint8_t *data, hid_send_fn send)
+{
+    const uint8_t space = (data[2] >> 2) & 3;
+    const uint16_t address = (data[4] << 8) | data[5];
+    const uint16_t count = (data[6] << 8) | data[7];
+    ESP_LOGI("hid", "Memory read: space=%u address=0x%02x%04x bytes=%u",
+             space, data[3], address, count);
+    read_remaining = 0;
+    if (!count) {
+        return;
+    }
+    if (space == 0 && !data[3] && address < EEPROM_SIZE && count <= EEPROM_SIZE - address) {
+        read_address = address;
+        read_remaining = count;
+        return;
+    }
+    // A read error uses the maximum size nibble, including the 0x1770 EEPROM probe.
+    memory_reply(0xf8, address, send);
+}
+
+void hid_tick(int64_t now_us, hid_send_fn send)
+{
+    if (!hid_link_ready()) {
+        return;
+    }
+    if (read_remaining) {
+        const uint16_t count = read_remaining < READ_CHUNK ? read_remaining : READ_CHUNK;
+        memory_reply((count - 1) << 4, read_address, send);
+        read_address += count;
+        read_remaining -= count;
+    } else if (continuous_reports && now_us >= next_report_us) {
+        hid_send_neutral(send);
+        next_report_us = now_us + 16000;
     }
 }
 
@@ -268,28 +347,36 @@ void hid_receive(uint16_t cid, const uint8_t *data, size_t length, hid_send_fn s
     }
     switch (data[1]) {
     case 0x11:
+        controls_initialized = true;
         leds = data[2] & 0xf0;
         break;
     case 0x12: {
-        if (length >= 4 && data[3] == 0x30) {
-            hid_send_neutral(send);
+        if (length >= 4) {
+            const uint8_t mode = data[3];
+            ESP_LOGI("hid", "Requested report mode 0x%02x", mode);
+            if (mode == 0x30 || mode == 0x31 || mode == 0x33) {
+                controls_initialized = true;
+                report_mode = mode;
+                continuous_reports = (data[2] & 4) != 0;
+                next_report_us = 0;
+                if (!read_remaining) {
+                    hid_send_neutral(send);
+                }
+            }
         }
         break;
     }
     case 0x15: {
+        controls_initialized = true;
         const uint8_t status[] = {0xa1, 0x20, 0, 0, leds, 0, 0, 0xc0};
         send(interrupt->peer, status, sizeof(status));
         return;
     }
-    case 0x17: { // Report an unavailable memory area, with the requested address.
+    case 0x17:
         if (length >= 8) {
-            const uint8_t error[] = {0xa1, 0x21, 0, 0, 0x08, data[4], data[5], 0};
-            uint8_t report[23] = {0};
-            memcpy(report, error, sizeof(error));
-            send(interrupt->peer, report, sizeof(report));
+            start_memory_read(data, send);
         }
         return;
-    }
     default:
         break;
     }

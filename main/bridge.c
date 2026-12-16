@@ -498,10 +498,7 @@ static void handle_acl(const struct packet *packet)
                 shutdown_neutral_sent = true;
                 ESP_LOGI(TAG, "Shutdown HID channels are open; waiting for Wii output");
             }
-            if (hid_link_ready() && hid_session_started()) {
-                ESP_LOGI(TAG, "Wii HID session active; starting 2-second shutdown hold");
-                state(SHUTDOWN_HOLD, 2000);
-            }
+
         }
     }
 }
@@ -616,7 +613,7 @@ static void serial_command(const char *line)
         printf("Bridge: %s, bond: %s, Wii power: unknown\n", states[operation],
                has_bond ? "stored" : storage_ready ? "none" : "storage error");
     } else if (!strcmp(line, "shutdown") && operation == SYNC_LINK &&
-               sync_bond_saved && hid_link_ready()) {
+               sync_bond_saved && hid_link_ready() && hid_controls_initialized()) {
         power_request = SHUTDOWN;
         ESP_LOGI(TAG, "Using the active sync HID session for the 2-second shutdown hold");
         state(SHUTDOWN_HOLD, 2000);
@@ -667,7 +664,8 @@ static void check_timeout(void)
             state(IDLE, 0);
         }
         ESP_LOGI(TAG, "Sync window expired");
-    } else if (operation == SHUTDOWN_HOLD && hid_link_ready() && handle != NO_HANDLE) {
+    } else if (operation == SHUTDOWN_HOLD && hid_link_ready() &&
+               hid_controls_initialized() && handle != NO_HANDLE) {
         send_power_disconnect();
     } else if (handle != NO_HANDLE &&
                (operation == SYNC_LINK || operation == PAGE_POWER ||
@@ -768,6 +766,17 @@ void app_main(void)
                     overflow = true;
                 }
             }
+        }
+        if ((operation == SYNC_LINK || operation == SHUTDOWN_HID || operation == SHUTDOWN_HOLD)
+            && uxQueueSpacesAvailable(acl_output) >= 2) {
+            hid_tick(esp_timer_get_time(), send_acl);
+        }
+        if (operation == SHUTDOWN_HID && hid_link_ready() && hid_controls_initialized()) {
+            ESP_LOGI(TAG, "Wii HID initialization complete; starting 2-second shutdown hold");
+            state(SHUTDOWN_HOLD, 2000);
+        } else if (operation == SHUTDOWN_HOLD && !hid_controls_initialized()) {
+            // Allow initialization reads to finish before starting the hold again.
+            state(SHUTDOWN_HID, 8000);
         }
         check_timeout();
     }
