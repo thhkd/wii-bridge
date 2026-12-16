@@ -16,11 +16,11 @@ output { display:block; overflow-wrap:anywhere; padding:.5rem 0; } summary { cur
 <h1>Wii Bridge</h1>
 <section id="setup" aria-label="Wi-Fi setup" hidden>
 <h2>Connect to Wi-Fi</h2>
-<button class="primary" id="begin">Start setup</button>
+<button class="primary" id="begin">Start setup and scan</button>
 <output id="setup-note" aria-live="polite"></output>
 <form id="setup-form" hidden>
 <label>Nearby 2.4 GHz networks<select id="networks"><option value="">Enter a network name manually</option></select></label>
-<button id="scan" type="button">Scan again</button>
+<button id="scan" type="button">Scan for Wi-Fi</button>
 <label>Network name<input id="setup-ssid" maxlength="32" required></label>
 <label>Wi-Fi password<input id="setup-password" type="password" autocomplete="new-password" minlength="8" maxlength="63" required></label>
 <button class="primary" id="join">Test connection</button>
@@ -73,6 +73,8 @@ const el = id => document.getElementById(id);
 let setupKey = '';
 let setupTimer;
 let hasScanned = false;
+let scanning = false;
+let previousNetworks = '';
 let checking = false;
 let bridgeUrl;
 const setupNote = text => { el('setup-note').textContent = text; };
@@ -96,24 +98,40 @@ function storeSetupKey(key) {
 }
 
 async function scanNetworks() {
-  const list = el('networks');
-  const button = el('scan');
-  button.disabled = true;
-  setupNote('Scanning for Wi-Fi networks…');
+  el('scan').disabled = true;
   try {
-    const networks = await setupRequest('/api/setup/scan', {method:'POST'});
+    await setupRequest('/api/setup/scan', {method:'POST'});
+    scanning = true;
+    previousNetworks = '';
+    setupNote('Scanning for 2.4 GHz networks for about 20 seconds. You can enter the name manually anytime.');
+  } catch (error) {
+    el('scan').disabled = false;
+    setupNote(error.message);
+  }
+}
+
+async function refreshScan() {
+  const result = await setupRequest('/api/setup/scan');
+  const list = el('networks');
+  const snapshot = JSON.stringify(result.networks);
+  if (snapshot !== previousNetworks) {
+    const selected = list.value;
     list.replaceChildren(new Option('Enter a network name manually', ''));
-    for (const network of networks) {
+    for (const network of result.networks) {
       const option = new Option(network.ssid + ' · ' + network.rssi + ' dBm' +
         (network.supported ? '' : ' · unsupported security'), network.ssid);
       option.disabled = !network.supported;
       list.append(option);
     }
-    setupNote(networks.length ? 'Choose a network or enter its name.' : 'Enter your network name manually.');
-  } catch (error) {
-    setupNote(error.message);
-  } finally {
-    button.disabled = false;
+    if (result.networks.some(network => network.ssid === selected)) list.value = selected;
+    previousNetworks = snapshot;
+  }
+  scanning = result.scanning;
+  el('scan').disabled = scanning;
+  if (!scanning) {
+    setupNote(result.networks.length ? 'Choose a network or enter its name.' :
+      result.rounds ? 'No networks found. Enter your 2.4 GHz network name manually or scan again.' :
+      'Wi-Fi scan failed. Enter the network name manually or scan again.');
   }
 }
 
@@ -122,32 +140,32 @@ async function refreshSetup() {
   checking = true;
   try {
     const s = await setupRequest('/api/setup/session');
-    if (!s.confirmed) {
-      setupNote('Briefly press BOOT on the ESP32. Leave the board powered on.');
-      return;
-    }
     el('setup-form').hidden = s.stage === 'connected';
     el('setup-finish').hidden = s.stage !== 'connected';
     el('join').disabled = s.stage === 'joining';
+    el('scan').disabled = s.stage === 'joining' || scanning;
     if (s.stage === 'connected') {
       bridgeUrl = 'http://' + s.ip + '/';
       el('bridge-address').textContent = bridgeUrl;
       el('bridge-address').href = bridgeUrl;
       el('setup-token').value = s.token;
       setupNote('Wi-Fi connected. Keep the address and token, then finish setup.');
-    } else if (s.stage === 'failed') {
+    } else if (s.stage === 'failed' && !scanning) {
       setupNote('Could not join Wi-Fi' + (s.reason ? ' (reason ' + s.reason + ')' : '') +
-        '. Check the password and try again.');
+        '. Check the network name and password, or try scanning again.');
     } else if (s.stage === 'joining') {
       setupNote('Testing your Wi-Fi. If the setup network drops briefly, reconnect to it.');
     } else if (!hasScanned) {
       hasScanned = true;
       await scanNetworks();
+    } else if (scanning) {
+      await refreshScan();
     }
   } catch (error) {
     if (error.status === 403) {
       storeSetupKey('');
       hasScanned = false;
+      scanning = false;
       clearInterval(setupTimer);
       el('begin').hidden = false;
       el('setup-form').hidden = true;
@@ -187,6 +205,7 @@ el('setup-form').onsubmit = async event => {
     await setupRequest('/api/wifi', {method:'POST',
       body:JSON.stringify({ssid:el('setup-ssid').value,password:el('setup-password').value})});
     el('setup-password').value = '';
+    scanning = false;
     refreshSetup();
   } catch (error) { el('join').disabled = false; setupNote(error.message); }
 };
