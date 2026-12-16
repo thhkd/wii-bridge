@@ -40,9 +40,10 @@ The HID responses cover synchronization diagnostics and a neutral controller rep
 | Test | Status |
 |---|---|
 | Build with the specified ESP-IDF for 4 MB ESP32 | Passed |
-| Flash and serial boot | Blocked in the development session by macOS serial-device access. Flash from the Mac's Terminal. The first expected line is `Wii Bridge serial-only prototype. Controller ready.` |
-| Initial sync | Pending. Look for legacy PIN, authentication and bond storage in the monitor. |
-| Wake from red LED standby | Pending. Put the console into red standby using its front power button, then run `power` and watch for green. If it stays red, record the log and test `power auth` from red standby. |
+| Flash and serial boot | Passed on the ESP32-D0WD-V3. Esptool verified all three flash writes, and the firmware reported `Controller ready` at 115200 baud. |
+| Initial sync | Passed on the bridge side. The Wii initiated the ACL link, legacy authentication succeeded, and the bridge stored the bond in NVS. Wii-side retention still needs a wake or reauthentication check. |
+| HCI power transaction | Passed twice at the controller. The bridge requested `0x15` and received successful local disconnect completion with reason `0x16`. A later page attempt returned HCI status `0x13` before any power request. |
+| Wake from red LED standby | LED result pending. Put the console into red standby using its front power button, then run `power` and watch for green. |
 | Shutdown | Pending. Run `power` from green and observe the transition to standby. If it remains green, record the HCI results. |
 | Wake after complete AC loss and restoration | Pending. Unplug only once the console is in standby. Reconnect AC, let the red LED settle, then run `power` without resyncing. |
 | Bond survives ESP32 reboot | Pending. Reboot, check `status`, then repeat wake without resyncing. |
