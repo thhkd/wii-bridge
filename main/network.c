@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 
 #include "cJSON.h"
 #include "freertos/FreeRTOS.h"
@@ -31,7 +32,7 @@ struct wifi_credentials {
 };
 
 struct network_secrets {
-    char token[33];
+    char reserved[33]; // Keep the on-flash layout of the setup password.
     char setup_password[17];
 };
 
@@ -64,8 +65,7 @@ static atomic_bool scan_stop;
 static atomic_uint scan_rounds;
 static atomic_int scan_error;
 static char setup_key[33];
-static char handoff_key[33];
-static int64_t handoff_deadline;
+static char integration_key[33];
 static struct wifi_credentials trial_credentials;
 static int64_t trial_deadline;
 enum trial_state { TRIAL_NONE, TRIAL_JOINING, TRIAL_CONNECTED, TRIAL_FAILED };
@@ -93,14 +93,12 @@ static esp_err_t load_secrets(void)
     size_t length = sizeof(secrets);
     esp_err_t result = nvs_get_blob(network_storage, "secrets_v1", &secrets, &length);
     if (result == ESP_OK) {
-        return length == sizeof(secrets) && secrets.token[32] == '\0' &&
-               secrets.setup_password[16] == '\0' && strlen(secrets.token) == 32 &&
+        return length == sizeof(secrets) && secrets.setup_password[16] == '\0' &&
                strlen(secrets.setup_password) == 16 ? ESP_OK : ESP_ERR_INVALID_SIZE;
     }
     if (result != ESP_ERR_NVS_NOT_FOUND) {
         return result;
     }
-    random_hex(secrets.token, 32);
     random_hex(secrets.setup_password, 16);
     ESP_RETURN_ON_ERROR(nvs_set_blob(network_storage, "secrets_v1", &secrets, sizeof(secrets)),
                         TAG, "store device secrets");
@@ -165,7 +163,7 @@ static esp_err_t json(httpd_req_t *req, const char *status, const char *body)
 
 static bool authorized_key(httpd_req_t *req, const char key[33])
 {
-    char supplied[sizeof(bearer_prefix) + sizeof(secrets.token)];
+    char supplied[sizeof(bearer_prefix) + sizeof(integration_key)];
     if (httpd_req_get_hdr_value_str(req, "Authorization", supplied, sizeof(supplied)) != ESP_OK ||
         strlen(supplied) != sizeof(bearer_prefix) - 1 + 32) {
         return false;
@@ -180,21 +178,13 @@ static bool authorized_key(httpd_req_t *req, const char key[33])
     return mismatch == 0;
 }
 
-static bool authorized(httpd_req_t *req)
+static bool request_at(httpd_req_t *req, esp_netif_t *interface)
 {
-    return authorized_key(req, secrets.token);
-}
-
-static bool from_setup_ap(httpd_req_t *req)
-{
-    if (!setup_mode) {
-        return false;
-    }
     struct sockaddr_storage local = {0};
     socklen_t length = sizeof(local);
     esp_netif_ip_info_t ip;
     if (getsockname(httpd_req_to_sockfd(req), (struct sockaddr *)&local, &length) != 0 ||
-        esp_netif_get_ip_info(setup_ap, &ip) != ESP_OK || !ip.ip.addr) {
+        esp_netif_get_ip_info(interface, &ip) != ESP_OK || !ip.ip.addr) {
         return false;
     }
     if (local.ss_family == AF_INET) {
@@ -207,9 +197,66 @@ static bool from_setup_ap(httpd_req_t *req)
     return false;
 }
 
+static bool from_setup_ap(httpd_req_t *req)
+{
+    return setup_mode && request_at(req, setup_ap);
+}
+
+static bool web_request(httpd_req_t *req, esp_netif_t *interface)
+{
+    char marker[4], host[64], origin[80];
+    if (!request_at(req, interface) ||
+        httpd_req_get_hdr_value_str(req, "X-Wii-Bridge-UI", marker, sizeof(marker)) != ESP_OK ||
+        strcmp(marker, "1") ||
+        httpd_req_get_hdr_value_str(req, "Host", host, sizeof(host)) != ESP_OK) {
+        return false;
+    }
+    esp_netif_ip_info_t ip;
+    if (esp_netif_get_ip_info(interface, &ip) != ESP_OK) {
+        return false;
+    }
+    char address[16];
+    snprintf(address, sizeof(address), IPSTR, IP2STR(&ip.ip));
+    char hostname[sizeof(host)];
+    strcpy(hostname, host);
+    char *port = strchr(hostname, ':');
+    if (port) {
+        if (strcmp(port, ":80")) {
+            return false;
+        }
+        *port = '\0';
+    }
+    if (strcmp(hostname, address) && (interface != station ||
+        (strcasecmp(hostname, "wii-bridge") && strcasecmp(hostname, "wii-bridge.home.arpa") &&
+         strcasecmp(hostname, "wii-bridge.local")))) {
+        return false;
+    }
+    // A browser cannot set a custom header cross-origin without an accepted preflight.
+    if (httpd_req_get_hdr_value_len(req, "Origin")) {
+        char expected[sizeof(origin)];
+        snprintf(expected, sizeof(expected), "http://%s", host);
+        if (httpd_req_get_hdr_value_str(req, "Origin", origin, sizeof(origin)) != ESP_OK ||
+            strcasecmp(origin, expected)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool lan_web_request(httpd_req_t *req)
+{
+    return !setup_mode && web_request(req, station);
+}
+
+static bool integration_request(httpd_req_t *req)
+{
+    return !setup_mode && request_at(req, station) && integration_key[0] &&
+           authorized_key(req, integration_key);
+}
+
 static bool setup_session(httpd_req_t *req)
 {
-    return from_setup_ap(req) && setup_deadline > esp_timer_get_time() &&
+    return from_setup_ap(req) && web_request(req, setup_ap) && setup_deadline > esp_timer_get_time() &&
            authorized_key(req, setup_key);
 }
 
@@ -220,8 +267,8 @@ static esp_err_t api_setup_info(httpd_req_t *req)
 
 static esp_err_t api_claim(httpd_req_t *req)
 {
-    if (!from_setup_ap(req)) {
-        return json(req, "404 Not Found", "{\"error\":\"Join the bridge setup Wi-Fi first\"}");
+    if (!from_setup_ap(req) || !web_request(req, setup_ap)) {
+        return json(req, "403 Forbidden", "{\"error\":\"Open the setup page on the bridge Wi-Fi first\"}");
     }
     if (setup_deadline > esp_timer_get_time()) {
         return json(req, "409 Conflict", "{\"error\":\"Setup is already open. Continue in the original tab or wait for it to expire.\"}");
@@ -255,8 +302,7 @@ static esp_err_t api_claim_status(httpd_req_t *req)
         esp_netif_get_ip_info(station, &ip);
     }
     snprintf(body, sizeof(body), "{\"stage\":\"%s\",\"ip\":\"" IPSTR
-             "\",\"reason\":%u,\"token\":\"%s\"}", stages[stage], IP2STR(&ip.ip),
-             atomic_load(&trial_reason), stage == TRIAL_CONNECTED ? secrets.token : "");
+             "\",\"reason\":%u}", stages[stage], IP2STR(&ip.ip), atomic_load(&trial_reason));
     return json(req, "200 OK", body);
 }
 
@@ -335,8 +381,8 @@ static void scan_worker(void *unused)
 
 static esp_err_t api_scan_start(httpd_req_t *req)
 {
-    if (!setup_session(req)) {
-        return json(req, "403 Forbidden", "{\"error\":\"Start setup from the bridge Wi-Fi page first\"}");
+    if (!(setup_mode ? setup_session(req) : lan_web_request(req))) {
+        return json(req, "403 Forbidden", "{\"error\":\"Open the Wii Bridge web page first\"}");
     }
     if (atomic_load(&trial_state) == TRIAL_JOINING) {
         return json(req, "409 Conflict", "{\"error\":\"Wait for the Wi-Fi connection test\"}");
@@ -359,8 +405,8 @@ static esp_err_t api_scan_start(httpd_req_t *req)
 
 static esp_err_t api_scan_status(httpd_req_t *req)
 {
-    if (!setup_session(req)) {
-        return json(req, "403 Forbidden", "{\"error\":\"Setup session expired. Start setup again.\"}");
+    if (!(setup_mode ? setup_session(req) : lan_web_request(req))) {
+        return json(req, "403 Forbidden", "{\"error\":\"Open the Wii Bridge web page first\"}");
     }
     struct discovered_network snapshot[MAX_NETWORKS];
     xSemaphoreTake(scan_lock, portMAX_DELAY);
@@ -428,13 +474,14 @@ static esp_err_t index_page(httpd_req_t *req)
 
 static esp_err_t api_control(httpd_req_t *req)
 {
-    if (!authorized(req)) {
-        return json(req, "401 Unauthorized", "{\"error\":\"authorization required\"}");
+    const enum bridge_action action = *(const enum bridge_action *)req->user_ctx;
+    const bool automation = action == BRIDGE_STATUS || action == BRIDGE_WAKE || action == BRIDGE_SHUTDOWN;
+    if (!lan_web_request(req) && !(automation && integration_request(req))) {
+        return json(req, "403 Forbidden", "{\"error\":\"Open the Wii Bridge web page or use an enabled Home Assistant key\"}");
     }
     if (restarting) {
         return json(req, "503 Service Unavailable", "{\"error\":\"reboot pending\"}");
     }
-    const enum bridge_action action = *(const enum bridge_action *)req->user_ctx;
     struct bridge_status status;
     const esp_err_t result = bridge_control(action, &status);
     if (result == ESP_ERR_NOT_FOUND) {
@@ -459,54 +506,34 @@ static esp_err_t api_control(httpd_req_t *req)
     return json(req, action == BRIDGE_STATUS || action == BRIDGE_UNPAIR ? "200 OK" : "202 Accepted", body);
 }
 
-static esp_err_t restart_with_response(httpd_req_t *req, const char *response)
+static esp_err_t restart_response(httpd_req_t *req)
 {
     if (restarting) {
         return json(req, "409 Conflict", "{\"error\":\"reboot already pending\"}");
     }
-    esp_err_t result = esp_timer_start_once(reboot_timer, 1200000);
-    if (result != ESP_OK) {
+    if (esp_timer_start_once(reboot_timer, 1200000) != ESP_OK) {
         return json(req, "500 Internal Server Error", "{\"error\":\"reboot scheduler failed\"}");
     }
     restarting = true;
-    return json(req, "202 Accepted", response);
-}
-
-static esp_err_t restart_response(httpd_req_t *req)
-{
-    return restart_with_response(req, "{\"rebooting\":true}");
+    return json(req, "202 Accepted", "{\"rebooting\":true}");
 }
 
 static esp_err_t api_reboot(httpd_req_t *req)
 {
-    if (!authorized(req)) {
-        return json(req, "401 Unauthorized", "{\"error\":\"authorization required\"}");
+    if (!lan_web_request(req)) {
+        return json(req, "403 Forbidden", "{\"error\":\"Open the Wii Bridge web page first\"}");
     }
     return restart_response(req);
 }
 
-static esp_err_t save_wifi(httpd_req_t *req, const struct wifi_credentials *config,
-                          const char *handoff)
+static esp_err_t save_wifi(httpd_req_t *req, const struct wifi_credentials *config)
 {
-    esp_err_t result = nvs_set_blob(network_storage, "wifi_v1", config, sizeof(*config));
-    if (result == ESP_OK) {
-        result = nvs_set_u8(network_storage, "setup_once", 0);
-    }
-    if (result == ESP_OK && handoff) {
-        result = nvs_set_str(network_storage, "handoff_v1", handoff);
-    }
-    if (result == ESP_OK) {
-        result = nvs_commit(network_storage);
-    }
-    if (result != ESP_OK) {
+    if (nvs_set_blob(network_storage, "wifi_v1", config, sizeof(*config)) != ESP_OK ||
+        nvs_set_u8(network_storage, "setup_once", 0) != ESP_OK ||
+        nvs_commit(network_storage) != ESP_OK) {
         return json(req, "500 Internal Server Error", "{\"error\":\"could not save Wi-Fi settings\"}");
     }
-    if (!handoff) {
-        return restart_response(req);
-    }
-    char body[82];
-    snprintf(body, sizeof(body), "{\"rebooting\":true,\"handoff\":\"%s\"}", handoff);
-    return restart_with_response(req, body);
+    return restart_response(req);
 }
 
 static esp_err_t api_finish_setup(httpd_req_t *req)
@@ -517,44 +544,42 @@ static esp_err_t api_finish_setup(httpd_req_t *req)
     if (atomic_load(&trial_state) != TRIAL_CONNECTED || restarting) {
         return json(req, "409 Conflict", "{\"error\":\"The bridge must finish joining your Wi-Fi first\"}");
     }
-    char handoff[33];
-    random_hex(handoff, 32);
-    return save_wifi(req, &trial_credentials, handoff);
+    return save_wifi(req, &trial_credentials);
 }
 
-static void load_handoff(void)
+static esp_err_t api_integration_key(httpd_req_t *req)
 {
-    // Consume the persistent copy on the first station boot. Later restarts cannot replay it.
-    size_t length = sizeof(handoff_key);
-    esp_err_t result = nvs_get_str(network_storage, "handoff_v1", handoff_key, &length);
-    if (result == ESP_ERR_NVS_NOT_FOUND) {
-        return;
+    if (!lan_web_request(req)) {
+        return json(req, "403 Forbidden", "{\"error\":\"Open the Wii Bridge web page first\"}");
     }
-    if (nvs_erase_key(network_storage, "handoff_v1") == ESP_OK &&
-        nvs_commit(network_storage) == ESP_OK && result == ESP_OK && length == sizeof(handoff_key)) {
-        handoff_deadline = esp_timer_get_time() + INT64_C(600000000);
+    if (req->method == HTTP_GET) {
+        return json(req, "200 OK", integration_key[0] ? "{\"enabled\":true}" : "{\"enabled\":false}");
     }
-}
-
-static esp_err_t api_handoff(httpd_req_t *req)
-{
-    if (setup_mode || !handoff_deadline || esp_timer_get_time() >= handoff_deadline ||
-        !authorized_key(req, handoff_key)) {
-        return json(req, "403 Forbidden", "{\"error\":\"Setup sign-in link is invalid, expired or already used\"}");
+    if (req->method == HTTP_POST) {
+        if (integration_key[0]) {
+            return json(req, "409 Conflict", "{\"error\":\"Delete the existing key before creating another\"}");
+        }
+        char key[33];
+        char body[65];
+        random_hex(key, 32);
+        if (nvs_set_str(network_storage, "ha_key_v1", key) != ESP_OK || nvs_commit(network_storage) != ESP_OK) {
+            return json(req, "500 Internal Server Error", "{\"error\":\"Could not save the Home Assistant key\"}");
+        }
+        memcpy(integration_key, key, sizeof(integration_key));
+        snprintf(body, sizeof(body), "{\"enabled\":true,\"key\":\"%s\"}", key);
+        return json(req, "201 Created", body);
     }
-    char body[58];
-    snprintf(body, sizeof(body), "{\"token\":\"%s\"}", secrets.token);
-    const esp_err_t sent = json(req, "200 OK", body);
-    if (sent == ESP_OK) {
-        handoff_deadline = 0;
-        memset(handoff_key, 0, sizeof(handoff_key));
+    esp_err_t result = nvs_erase_key(network_storage, "ha_key_v1");
+    if ((result != ESP_OK && result != ESP_ERR_NVS_NOT_FOUND) || nvs_commit(network_storage) != ESP_OK) {
+        return json(req, "500 Internal Server Error", "{\"error\":\"Could not delete the Home Assistant key\"}");
     }
-    return sent;
+    memset(integration_key, 0, sizeof(integration_key));
+    return json(req, "200 OK", "{\"enabled\":false}");
 }
 
 static esp_err_t api_wifi(httpd_req_t *req)
 {
-    if (setup_mode ? !setup_session(req) : !authorized(req)) {
+    if (setup_mode ? !setup_session(req) : !lan_web_request(req)) {
         return json(req, "401 Unauthorized", "{\"error\":\"authorization required\"}");
     }
     if (restarting || req->content_len == 0 || req->content_len > 768) {
@@ -588,7 +613,7 @@ static esp_err_t api_wifi(httpd_req_t *req)
     strcpy(config.password, password->valuestring);
     cJSON_Delete(object);
     if (!setup_mode) {
-        return save_wifi(req, &config, NULL);
+        return save_wifi(req, &config);
     }
     int stage = atomic_load(&trial_state);
     if (stage == TRIAL_JOINING || stage == TRIAL_CONNECTED) {
@@ -608,8 +633,8 @@ static esp_err_t api_wifi(httpd_req_t *req)
 
 static esp_err_t api_update(httpd_req_t *req)
 {
-    if (!authorized(req)) {
-        return json(req, "401 Unauthorized", "{\"error\":\"authorization required\"}");
+    if (!lan_web_request(req)) {
+        return json(req, "403 Forbidden", "{\"error\":\"Open the Wii Bridge web page first\"}");
     }
     struct bridge_status status;
     if (restarting || setup_mode || bridge_control(BRIDGE_STATUS, &status) != ESP_OK ||
@@ -663,10 +688,12 @@ static esp_err_t start_server(void)
         {"/api/setup", HTTP_GET, api_setup_info, NULL},
         {"/api/setup/session", HTTP_POST, api_claim, NULL},
         {"/api/setup/session", HTTP_GET, api_claim_status, NULL},
-        {"/api/setup/scan", HTTP_POST, api_scan_start, NULL},
-        {"/api/setup/scan", HTTP_GET, api_scan_status, NULL},
+        {"/api/wifi/scan", HTTP_POST, api_scan_start, NULL},
+        {"/api/wifi/scan", HTTP_GET, api_scan_status, NULL},
         {"/api/setup/finish", HTTP_POST, api_finish_setup, NULL},
-        {"/api/setup/handoff", HTTP_POST, api_handoff, NULL},
+        {"/api/integration/key", HTTP_GET, api_integration_key, NULL},
+        {"/api/integration/key", HTTP_POST, api_integration_key, NULL},
+        {"/api/integration/key", HTTP_DELETE, api_integration_key, NULL},
         {"/api/status", HTTP_GET, api_control, (void *)&status},
         {"/api/power/on", HTTP_POST, api_control, (void *)&wake},
         {"/api/power/off", HTTP_POST, api_control, (void *)&shutdown},
@@ -696,7 +723,12 @@ esp_err_t network_start(bridge_control_fn control)
 {
     bridge_control = control;
     ESP_RETURN_ON_ERROR(nvs_open("bridge_net", NVS_READWRITE, &network_storage), TAG, "open network storage");
-    ESP_RETURN_ON_ERROR(load_secrets(), TAG, "load secrets");
+    ESP_RETURN_ON_ERROR(load_secrets(), TAG, "load setup password");
+    size_t key_length = sizeof(integration_key);
+    if (nvs_get_str(network_storage, "ha_key_v1", integration_key, &key_length) != ESP_OK ||
+        key_length != sizeof(integration_key)) {
+        memset(integration_key, 0, sizeof(integration_key));
+    }
     ESP_RETURN_ON_ERROR(esp_netif_init(), TAG, "initialize network");
     ESP_RETURN_ON_ERROR(esp_event_loop_create_default(), TAG, "start event loop");
 
@@ -744,7 +776,6 @@ esp_err_t network_start(bridge_control_fn control)
         ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_APSTA), TAG, "select setup mode");
         ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &wifi), TAG, "configure setup AP");
     } else {
-        load_handoff();
         memcpy(wifi.sta.ssid, config.ssid, sizeof(wifi.sta.ssid));
         memcpy(wifi.sta.password, config.password, sizeof(config.password));
         wifi.sta.threshold.authmode = WIFI_AUTH_WPA2_PSK;
@@ -775,7 +806,6 @@ void network_show_setup(void)
         esp_netif_get_ip_info(station, &ip);
         printf("Station IP: " IPSTR "\n", IP2STR(&ip.ip));
     }
-    printf("API token: %s\n", secrets.token);
 }
 
 void network_enter_setup(void)

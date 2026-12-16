@@ -12,6 +12,9 @@ form,.actions { display:flex; flex-wrap:wrap; gap:.65rem; align-items:end; } lab
 input,button,select { font:inherit; padding:.6rem; border:1px solid #777; border-radius:.35rem; min-width:0; }
 button { cursor:pointer; } .primary { background:#165f9a; color:white; border-color:#165f9a; }
 output { display:block; overflow-wrap:anywhere; padding:.5rem 0; } summary { cursor:pointer; } details form { margin-top:1rem; }
+.network-field { width:100%; display:grid; grid-template-columns:1fr auto; gap:.4rem .65rem; align-items:center; }
+.network-field label { display:block; }
+.network-field input,.network-field select,.network-field output { grid-column:1 / -1; }
 </style>
 <h1>Wii Bridge</h1>
 <section id="setup" aria-label="Wi-Fi setup" hidden>
@@ -29,16 +32,7 @@ output { display:block; overflow-wrap:anywhere; padding:.5rem 0; } summary { cur
 <p>Finish setup, rejoin your home Wi-Fi, then use the link below to open the controls.</p>
 <button class="primary" id="finish">Finish setup and restart</button>
 <p><a id="bridge-address" hidden>Open Wii Bridge controls</a></p>
-<details><summary>Manual sign-in backup</summary>
-<label>API token<input id="setup-token" type="text" readonly></label>
-</details>
 </div>
-</section>
-<section id="authentication" aria-label="Authentication" hidden>
-<form id="auth">
-<label>API token<input id="token" type="password" maxlength="32" autocomplete="off" required></label>
-<button class="primary">Connect</button>
-</form>
 </section>
 <output id="message" aria-live="polite"></output>
 <div id="controls" hidden>
@@ -54,15 +48,27 @@ output { display:block; overflow-wrap:anywhere; padding:.5rem 0; } summary { cur
 </section>
 <details id="ha">
 <summary>Home Assistant</summary>
-<p>Use this value in the Authorization header of your Home Assistant REST commands.</p>
+<p>Generate a key for Home Assistant only if you plan to use it.</p>
+<div class="actions">
+<button type="button" id="generate-key">Generate key</button>
+<button type="button" id="delete-key" disabled>Delete key</button>
+</div>
+<output id="ha-status" aria-live="polite"></output>
+<div id="key-result" hidden>
 <label>Authorization<input id="ha-token" type="text" readonly></label>
-<p><button id="copy-token">Select authorization value</button></p>
-<p><button id="sign-out">Sign out of this browser</button></p>
+<p><button type="button" id="copy-token">Select authorization value</button></p>
+</div>
 </details>
 <details id="wifi">
 <summary>Wi-Fi configuration</summary>
 <form id="wifi-form">
-<label>Network name<input id="ssid" maxlength="32" required></label>
+<div class="network-field">
+<label for="ssid">Network name</label>
+<button id="lan-scan" type="button">Scan Wi-Fi</button>
+<input id="ssid" maxlength="32" required>
+<select id="lan-networks" aria-label="Nearby 2.4 GHz networks" hidden></select>
+<output id="lan-scan-status" aria-live="polite" hidden></output>
+</div>
 <label>Wi-Fi password<input id="password" type="password" minlength="8" maxlength="63" required></label>
 <button class="primary">Save and restart</button>
 </form>
@@ -86,13 +92,13 @@ let scanning = false;
 let previousNetworks = '';
 let checking = false;
 let bridgeUrl;
-let token = '';
 let timer;
-const TOKEN_STORE = 'wii-bridge-lan-token';
+let lanScanTimer;
+const UI_HEADER = {'X-Wii-Bridge-UI':'1'};
 const setupNote = text => { el('setup-note').textContent = text; };
 
 async function setupRequest(path, {method = 'GET', body} = {}) {
-  const headers = setupKey ? {Authorization:'Bearer ' + setupKey} : {};
+  const headers = setupKey ? {...UI_HEADER, Authorization:'Bearer ' + setupKey} : {...UI_HEADER};
   if (body) headers['Content-Type'] = 'application/json';
   const response = await fetch(path, {method, body, headers, cache:'no-store'});
   const result = await response.json();
@@ -112,7 +118,7 @@ function storeSetupKey(key) {
 async function scanNetworks() {
   el('scan').disabled = true;
   try {
-    await setupRequest('/api/setup/scan', {method:'POST'});
+    await setupRequest('/api/wifi/scan', {method:'POST'});
     scanning = true;
     previousNetworks = '';
     setupNote('Scanning for 2.4 GHz networks for about 20 seconds. You can enter the name manually anytime.');
@@ -122,20 +128,23 @@ async function scanNetworks() {
   }
 }
 
+function fillNetworks(list, networks) {
+  const selected = list.value;
+  list.replaceChildren(new Option('Choose a network or enter its name', ''));
+  for (const network of networks) {
+    const option = new Option(network.ssid + ' · ' + network.rssi + ' dBm' +
+      (network.supported ? '' : ' · unsupported security'), network.ssid);
+    option.disabled = !network.supported;
+    list.append(option);
+  }
+  if (networks.some(network => network.ssid === selected)) list.value = selected;
+}
+
 async function refreshScan() {
-  const result = await setupRequest('/api/setup/scan');
-  const list = el('networks');
+  const result = await setupRequest('/api/wifi/scan');
   const snapshot = JSON.stringify(result.networks);
   if (snapshot !== previousNetworks) {
-    const selected = list.value;
-    list.replaceChildren(new Option('Enter a network name manually', ''));
-    for (const network of result.networks) {
-      const option = new Option(network.ssid + ' · ' + network.rssi + ' dBm' +
-        (network.supported ? '' : ' · unsupported security'), network.ssid);
-      option.disabled = !network.supported;
-      list.append(option);
-    }
-    if (result.networks.some(network => network.ssid === selected)) list.value = selected;
+    fillNetworks(el('networks'), result.networks);
     previousNetworks = snapshot;
   }
   scanning = result.scanning;
@@ -158,8 +167,7 @@ async function refreshSetup() {
     el('scan').disabled = s.stage === 'joining' || scanning;
     if (s.stage === 'connected') {
       bridgeUrl = 'http://' + s.ip + '/';
-      el('setup-token').value = s.token;
-      setupNote('Wi-Fi connected. Finish setup to get the sign-in link.');
+      setupNote('Wi-Fi connected. Finish setup to open the Wii controls.');
     } else if (s.stage === 'failed' && !scanning) {
       setupNote('Could not join Wi-Fi' + (s.reason ? ' (reason ' + s.reason + ')' : '') +
         '. Check the network name and password, or try scanning again.');
@@ -207,7 +215,6 @@ el('networks').onchange = event => {
   if (event.target.value) el('setup-ssid').value = event.target.value;
 };
 el('scan').onclick = scanNetworks;
-el('setup-token').onclick = () => el('setup-token').select();
 el('setup-form').onsubmit = async event => {
   event.preventDefault();
   el('join').disabled = true;
@@ -222,18 +229,18 @@ el('setup-form').onsubmit = async event => {
 el('finish').onclick = async () => {
   el('finish').disabled = true;
   try {
-    const result = await setupRequest('/api/setup/finish', {method:'POST'});
+    await setupRequest('/api/setup/finish', {method:'POST'});
     clearInterval(setupTimer);
     storeSetupKey('');
     const link = el('bridge-address');
-    link.href = bridgeUrl + (result.handoff ? '#setup=' + result.handoff : '');
+    link.href = bridgeUrl;
     link.hidden = false;
     setupNote('Setup saved. Rejoin your home Wi-Fi, then select Open Wii Bridge controls below.');
   } catch (error) { el('finish').disabled = false; setupNote(error.message); }
 };
 async function request(path, body, headers = {}, method = 'POST') {
   const res = await fetch(path, {method, body, cache:'no-store',
-    headers:{...headers, Authorization:'Bearer ' + token}});
+    headers:{...headers, ...UI_HEADER}});
   const result = await res.json();
   if (!res.ok) {
     const error = new Error(result.error || 'Request failed');
@@ -250,79 +257,90 @@ async function status() {
   return s;
 }
 function feedback(text) { el('message').textContent = text; }
-function rememberToken(value) {
-  try {
-    if (value) localStorage.setItem(TOKEN_STORE, value);
-    else localStorage.removeItem(TOKEN_STORE);
-  } catch (_) {}
-}
-
-async function signIn(value) {
-  token = value;
-  try {
-    await status();
-    rememberToken(token);
-    el('token').value = '';
-    el('ha-token').value = 'Bearer ' + token;
-    el('authentication').hidden = true;
-    el('controls').hidden = false;
-    feedback('');
-    clearInterval(timer);
-    timer = setInterval(() => status().catch(() => {}), 1800);
-  } catch (error) {
-    token = '';
-    el('controls').hidden = true;
-    el('authentication').hidden = false;
-    if (error.status === 401) rememberToken('');
-    feedback(error.message);
-  }
+function showKeyState(result) {
+  el('generate-key').disabled = result.enabled;
+  el('delete-key').disabled = !result.enabled;
+  el('ha-status').textContent = result.enabled ? 'Home Assistant key enabled.' : 'Home Assistant key disabled.';
 }
 
 async function initialize() {
   try {
     const info = await setupRequest('/api/setup');
     el('setup').hidden = !info.setup;
-    el('authentication').hidden = info.setup;
     if (info.setup) {
       try { setupKey = sessionStorage.getItem('wii-bridge-setup') || ''; } catch (_) {}
       if (setupKey) resumeSetup();
       return;
     }
-    const code = new URLSearchParams(location.hash.slice(1)).get('setup');
-    if (code && /^[a-f0-9]{32}$/.test(code)) {
-      const res = await fetch('/api/setup/handoff', {method:'POST', cache:'no-store',
-        headers:{Authorization:'Bearer ' + code}});
-      const result = await res.json();
-      if (res.ok) {
-        history.replaceState(null, '', location.pathname + location.search);
-        await signIn(result.token);
-        return;
-      }
-      if (res.status === 403) history.replaceState(null, '', location.pathname + location.search);
-      feedback(result.error || 'Could not use the setup sign-in link.');
-    }
-    let saved = '';
-    try { saved = localStorage.getItem(TOKEN_STORE) || ''; } catch (_) {}
-    if (saved) await signIn(saved);
+    // Remove the obsolete browser token when upgrading from 0.2.x.
+    try { localStorage.removeItem('wii-bridge-lan-token'); } catch (_) {}
+    await status();
+    el('controls').hidden = false;
+    clearInterval(timer);
+    timer = setInterval(() => status().catch(() => {}), 1800);
+    showKeyState(await request('/api/integration/key', undefined, {}, 'GET'));
   } catch (error) {
-    el('authentication').hidden = false;
     feedback(error.message);
   }
 }
 
-el('auth').onsubmit = event => {
-  event.preventDefault();
-  signIn(el('token').value.trim());
+el('generate-key').onclick = async () => {
+  el('generate-key').disabled = true;
+  try {
+    const result = await request('/api/integration/key');
+    showKeyState(result);
+    el('ha-token').value = 'Bearer ' + result.key;
+    el('key-result').hidden = false;
+    el('ha-status').textContent = 'Copy this key into Home Assistant. It is shown once.';
+  } catch (error) {
+    el('generate-key').disabled = false;
+    el('ha-status').textContent = error.message;
+  }
+};
+el('delete-key').onclick = async () => {
+  if (!confirm('Delete the Home Assistant key?')) return;
+  try {
+    const result = await request('/api/integration/key', undefined, {}, 'DELETE');
+    showKeyState(result);
+    el('ha-token').value = '';
+    el('key-result').hidden = true;
+  } catch (error) { el('ha-status').textContent = error.message; }
 };
 el('ha-token').onclick = () => el('ha-token').select();
 el('copy-token').onclick = () => { el('ha-token').focus(); el('ha-token').select(); };
-el('sign-out').onclick = () => {
-  rememberToken('');
-  token = '';
-  clearInterval(timer);
-  el('ha-token').value = '';
-  el('controls').hidden = true;
-  el('authentication').hidden = false;
+el('lan-networks').onchange = event => {
+  if (event.target.value) el('ssid').value = event.target.value;
+};
+async function pollLanScan() {
+  try {
+    const result = await request('/api/wifi/scan', undefined, {}, 'GET');
+    fillNetworks(el('lan-networks'), result.networks);
+    el('lan-networks').hidden = !result.networks.length;
+    if (result.scanning) {
+      lanScanTimer = setTimeout(pollLanScan, 900);
+    } else {
+      el('lan-scan').disabled = false;
+      el('lan-scan-status').textContent = result.networks.length
+        ? 'Choose a network or enter its name manually.'
+        : 'No networks found. Enter the network name manually or scan again.';
+    }
+  } catch (error) {
+    el('lan-scan').disabled = false;
+    el('lan-scan-status').textContent = error.message;
+  }
+}
+el('lan-scan').onclick = async () => {
+  clearTimeout(lanScanTimer);
+  el('lan-scan').disabled = true;
+  el('lan-scan-status').hidden = false;
+  el('lan-scan-status').textContent = 'Scanning for 2.4 GHz networks…';
+  try {
+    await request('/api/wifi/scan');
+    await pollLanScan();
+  } catch (error) {
+    el('lan-scan').disabled = false;
+    el('lan-scan-status').textContent = error.message;
+  }
 };
 initialize();
 document.querySelectorAll('[data-path]').forEach(button => {
