@@ -1,18 +1,17 @@
 # Wii Bridge
 
-ESP32 Wi-Fi to Bluetooth Classic bridge for Nintendo Wii power control and Home Assistant integration. This first milestone is the serial-only Bluetooth proof of concept.
+ESP32 Wi-Fi to Bluetooth Classic bridge for Nintendo Wii power control and Home Assistant integration. The bridge sends the Wii Remote power sequence over Bluetooth and accepts separate wake and shutdown requests over local Wi-Fi.
 
 ## Build and flash
 
 Use the original ESP32-WROOM-32 with 4 MB flash and Bluetooth Classic. The reproducible build uses ESP-IDF `v5.5.6-787-g3da43e9ec1b` (commit `3da43e9ec1b92ca238b32e5741279981d9091369`) and Python 3.13.0 on macOS arm64. This checkout's `idf.py flash` invokes its bundled esptool 4.14.0. There are no external components or submodules.
 
-From the repository directory:
+From the repository directory, use a fresh build configuration for the first network-capable USB flash. The new partition table preserves the existing NVS partition, including the Wii bond.
 
 ```bash
 source ~/esp/esp-idf/export.sh
 export IDF_COMPONENT_MANAGER=0
-idf.py build
-idf.py -p /dev/cu.usbserial-0001 flash monitor
+idf.py -B build/lan -D SDKCONFIG=build/lan/sdkconfig -p /dev/cu.usbserial-0001 flash monitor
 ```
 
 The monitor is 115200 baud. Type a command and press Enter. Exit the monitor with Ctrl+].
@@ -27,6 +26,62 @@ The monitor is 115200 baud. Type a command and press Enter. Exit the monitor wit
 | `shutdown` | Experimental. With the Wii on, authenticate, establish an active HID session, answer controller initialization, hold the initialized session for two seconds, then request `0x15`. |
 | `probe` | Pages the Wii and disconnects with ordinary reason `0x13`. Use this to check whether paging itself causes the console to wake. |
 | `unpair` | Forgets the local bond in NVS. The Wii may retain its copy. |
+| `wifi` | Shows the API token and the setup AP credentials or station IP on the local serial console. |
+| `wifi setup` | Restarts into protected setup mode. The Wii pairing is preserved. |
+
+## Wi-Fi setup and Home Assistant
+
+1. After the first flash, type `wifi` in the monitor. Save the per-device API token and join the `Wii-Bridge-XXXX` access point with its displayed setup password.
+2. Open [http://192.168.4.1/](http://192.168.4.1/), enter the API token, and save the SSID and password of your 2.4 GHz WPA2-capable home network. The bridge reboots in station mode. Only the ESP32 joins Wi-Fi.
+3. Rejoin your home network. The ESP32 prints its DHCP address after it connects. Open that address and enter the same API token. Use that address in Home Assistant until you have a DHCP reservation and local DNS record. The firmware sets the DHCP hostname to `wii-bridge`. It does not create a DNS record on your router.
+4. If you've entered the wrong network credentials, reconnect serial and type `wifi setup`. Setup mode stays enabled until a new Wi-Fi configuration is saved.
+
+The ESP32 rejoins its saved network automatically. The AP password, API token, and Wi-Fi configuration are stored locally in flash. Use the HTTP API on a trusted LAN and keep the token private. This first network build provides local transport over HTTP and does not include TLS or signed-image enforcement.
+
+### REST API
+
+All endpoints require an `Authorization: Bearer YOUR_TOKEN` header. A `202` means the request was accepted. It does not establish the Wii's resulting power state. Commands are asynchronous, and a busy bridge rejects further Bluetooth actions with `409`.
+
+| Method | Path | Result |
+|---|---|---|
+| GET | `/api/status` | Firmware version, bridge operation, last diagnostic, pairing, Wi-Fi mode, and unknown Wii power state. |
+| POST | `/api/power/on` | Try the verified Bluetooth wake sequence. |
+| POST | `/api/power/off` | Try the verified HID shutdown sequence. |
+| POST | `/api/pair` | Open the Wii SYNC window. |
+| POST | `/api/unpair` | Clear the bridge's local bond. |
+| POST | `/api/reboot` | Restart the bridge. |
+| POST | `/api/wifi` | Save an SSID and password as JSON, then restart. |
+| POST | `/api/update` | Upload a raw Wii Bridge application `.bin` in station mode while the bridge is idle. |
+
+OTA writes the inactive app partition, validates the image and its project name, and then selects it for the next boot. Each slot is 0x1f0000 bytes. Upload the application binary, such as `build/lan/wii-bridge.bin`. Recover via USB if an uploaded image cannot boot or join Wi-Fi. Hardware OTA validation is pending.
+
+### Home Assistant example
+
+Add the following under `rest_command` in Home Assistant's `configuration.yaml` and restart Home Assistant.
+
+```yaml
+rest_command:
+  wii_wake:
+    url: !secret wii_bridge_wake_url
+    method: post
+    headers:
+      Authorization: !secret wii_bridge_authorization
+  wii_shutdown:
+    url: !secret wii_bridge_shutdown_url
+    method: post
+    headers:
+      Authorization: !secret wii_bridge_authorization
+```
+
+In your private `secrets.yaml`, replace the example hostname with the ESP32's IP address or DNS name and replace `YOUR_TOKEN` with the token shown by the serial `wifi` command.
+
+```yaml
+wii_bridge_wake_url: "http://wii-bridge.home.arpa/api/power/on"
+wii_bridge_shutdown_url: "http://wii-bridge.home.arpa/api/power/off"
+wii_bridge_authorization: "Bearer YOUR_TOKEN"
+```
+
+Call `rest_command.wii_wake` and `rest_command.wii_shutdown` from separate Home Assistant buttons, scripts, or automations. The bridge does not expose a stateful switch. See the [Home Assistant RESTful Command documentation](https://www.home-assistant.io/integrations/rest_command/).
 
 ## Bluetooth sequence
 
@@ -34,25 +89,26 @@ The monitor is 115200 baud. Type a command and press Enter. Exit the monitor wit
 2. For a power-button test, page the saved address directly and supply the saved key if the controller requests it. On ACL connection, send the HCI Disconnect command with reason `0x15` immediately. The published standby trace has no HID exchange. The local controller may report `0x16` in the completion event even though the requested peer-side reason was `0x15`. That completion confirms the Bluetooth link closed. Use the Wii's LED to determine the outcome.
 3. For the shutdown experiment, start with the Wii on at the Wii Menu. `shutdown` opens the two HID channels, answers the Wii's memory reads and waits for controller initialization, then keeps the session open for two seconds before requesting `0x15`. This tests the behavior of an already-connected remote. A long hold on a physical Wii Remote requests a disconnect. There is no confirmed power-off button report in this build.
 
-The HID responses cover synchronization diagnostics and a neutral controller report. Full controller emulation, motion data and extension support are outside this prototype. If the Wii refuses to complete sync, capture the logs before retrying. This Bluetooth build runs from USB serial. Both Bluetooth commands have worked on the test console. The Home Assistant milestone can expose them as actions with an unknown console state.
+The HID responses cover synchronization diagnostics and a neutral controller report. Full controller emulation, motion data and extension support are outside this prototype. If the Wii refuses to complete sync, capture the logs before retrying. Both Bluetooth commands were verified on the test console. The REST API exposes them as independent, asynchronous requests.
 
 ## Hardware validation
 
 | Test | Status |
 |---|---|
-| Build with the specified ESP-IDF for 4 MB ESP32 | Passed through 0.1.3. |
+| Build with the specified ESP-IDF for 4 MB ESP32 | Passed through 0.2.0. |
+| Wi-Fi, REST, Home Assistant and OTA on the ESP32 | Pending hardware validation of 0.2.0. |
 | Flash and serial boot | 0.1.0 passed on the ESP32-D0WD-V3. Esptool verified all three flash writes, and the firmware reported `Controller ready` at 115200 baud. |
 | Initial sync | 0.1.0 saved a key after Bluetooth authentication, before HID initialized. 0.1.1 adds a minimal HID SDP responder and requires HID initialization before storing a fresh bond. A fresh 0.1.1 pairing was followed by a confirmed wake. |
 | HCI power transaction | Passed twice at the controller. The bridge requested `0x15` and received successful local disconnect completion with reason `0x16`. A later page attempt returned HCI status `0x13` before any power request. |
 | Wake from red LED standby | Passed on 0.1.1. The operator observed the Wii turn on after running `power`. 0.1.0 had previously failed to establish the standby ACL with status `0x0f`. |
-| Shutdown | `power` and `power auth` left the Wii on with 0.1.1. On 0.1.2, the Wii opened both HID channels, sent memory report `0x17`, and closed the ACL 190 ms later, before the bridge sent `0x15`. Version 0.1.3 implements EEPROM reads and waits for controller initialization. Its memory replies passed a host-side test. Passed on 0.1.3. The operator observed the LED change from green to yellow/amber, confirming wireless shutdown to WiiConnect24 standby. Remote shutdown directly to red standby remains to be checked. |
+| Shutdown | `power` and `power auth` left the Wii on with 0.1.1. On 0.1.2, the Wii opened both HID channels, sent memory report `0x17`, and closed the ACL 190 ms later, before the bridge sent `0x15`. Version 0.1.3 implements EEPROM reads and waits for controller initialization. Its memory replies passed a host-side test. Passed on 0.1.3. Shutdown first reached yellow/amber WiiConnect24 standby. After enabling Ignore Standby in Priiloader, the operator confirmed green → red. |
 | Wake after complete AC loss and restoration | Pending. Unplug only once the console is in standby. Reconnect AC, let the red LED settle, then run `power` without resyncing. |
 | Bond survives ESP32 reboot | Passed. The 0.1.1 bond carried over to 0.1.2 and wake still worked without resyncing. |
 | Physical Wii Remotes and repeated cycles | Pending. Check existing remotes and repeat at least five wake and shutdown cycles. |
 
 The Wii selects its standby mode locally. To use red standby, turn off **Wii Options → Wii Settings → WiiConnect24 → Standby Connection**. Then verify that `shutdown` takes the Wii from green to red and that `power` wakes it again without resyncing. See [Nintendo's Standby Connection instructions](https://en-americas-support.nintendo.com/app/answers/detail/a_id/4418/p/172).
 
-After flashing 0.1.1, run `pair` again. A 0.1.0 bond is ineligible for power commands because the old firmware wrote it before HID initialized. Shut down using the console's front power button for the red-standby test.
+After flashing 0.1.1, run `pair` again. A 0.1.0 bond is ineligible for power commands because the old firmware wrote it before HID initialized. The test console uses Priiloader **Settings → Ignore Standby → On** to reach red standby while offline.
 
 If the Wii wakes, run `probe` from a fresh red standby as a control and record the LED result. A successful ordinary disconnect and a successful power disconnect may have the same initiator-side HCI status.
 

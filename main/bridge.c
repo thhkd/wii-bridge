@@ -10,11 +10,13 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/queue.h"
+#include "freertos/semphr.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 
 #include "hid.h"
 #include "sdp.h"
+#include "network.h"
 
 enum {
     HCI_COMMAND = 1,
@@ -72,6 +74,12 @@ struct bond {
 };
 
 static const char *TAG = "wii";
+static SemaphoreHandle_t bridge_lock;
+static const char *last_result = "none";
+static const char *const states[] = {
+    "idle", "sync window", "sync link", "power connection",
+    "opening shutdown HID", "shutdown hold", "disconnecting", "fault"
+};
 static const char *BOND_KEY = "console_v2";
 static QueueHandle_t incoming;
 static QueueHandle_t commands;
@@ -287,6 +295,7 @@ static void save_bond_if_complete(void)
         saved = candidate;
         has_bond = true;
         sync_bond_saved = true;
+        last_result = "bond stored";
         ESP_LOGI(TAG, "Wii bond stored after HID initialization");
         state(SYNC_LINK, 8000);
     } else {
@@ -336,6 +345,7 @@ static void handle_connection_complete(const uint8_t *p)
         return;
     }
     if (p[0]) {
+        last_result = "Bluetooth connection failed";
         ESP_LOGW(TAG, "Connection failed, HCI status 0x%02x", p[0]);
         state(IDLE, 0);
         return;
@@ -392,6 +402,7 @@ static void handle_authentication(const uint8_t *p)
         return;
     }
     if (p[0]) {
+        last_result = "Bluetooth authentication failed";
         ESP_LOGW(TAG, "Authentication failed, HCI status 0x%02x", p[0]);
         end_link(NORMAL_REASON);
         return;
@@ -423,11 +434,16 @@ static void handle_disconnection(const uint8_t *p)
         return;
     }
     if (power_sent) {
+        last_result = p[3] == 0x16 ? "power disconnect completed; Wii state unknown"
+                                   : "Wii closed the link; power result unknown";
         ESP_LOGI(TAG, "Power transaction finished at HCI; observe the Wii LED");
     }
     if (operation == SYNC_LINK && !sync_bond_saved) {
         ESP_LOGW(TAG, "Sync ended before bond verification (auth=%u, key=%u, HID=%u)",
                  authenticated, got_key, hid_session_started());
+    }
+    if (operation == SHUTDOWN_HID || operation == SHUTDOWN_HOLD) {
+        last_result = "Wii disconnected before shutdown request";
     }
     power_sent = false;
     handle = NO_HANDLE;
@@ -582,7 +598,7 @@ static void handle_event(const struct packet *packet)
     }
 }
 
-static void forget_bond(void)
+static esp_err_t forget_bond(void)
 {
     esp_err_t result = nvs_erase_key(storage, "console_v1");
     if (result == ESP_OK || result == ESP_ERR_NVS_NOT_FOUND) {
@@ -595,20 +611,74 @@ static void forget_bond(void)
         memset(&saved, 0, sizeof(saved));
         memset(&candidate, 0, sizeof(candidate));
         has_bond = false;
+        last_result = "bond cleared";
         ESP_LOGI(TAG, "Local bond cleared");
     } else {
         ESP_LOGE(TAG, "Could not clear bond: %s", esp_err_to_name(result));
     }
+    return result;
+}
+
+static esp_err_t start_pairing(void)
+{
+    const uint8_t scan = 3;
+    if (!queue_command(SCAN_ENABLE, &scan, 1)) {
+        return ESP_FAIL;
+    }
+    state(SYNC_WINDOW, 20000);
+    last_result = "press Wii SYNC within 20 seconds";
+    ESP_LOGI(TAG, "Sync window open for 20 seconds");
+    return ESP_OK;
+}
+
+static esp_err_t page_wii(enum power_request request)
+{
+    if (!has_bond) {
+        return ESP_ERR_NOT_FOUND;
+    }
+    power_request = request;
+    uint8_t parameters[13] = {0, 0, 0, 0, 0, 0, 0x1e, 0xff, 1, 0, 0, 0, 1};
+    memcpy(parameters, saved.address, ADDRESS_SIZE);
+    if (!queue_command(CREATE_CONNECTION, parameters, sizeof(parameters))) {
+        return ESP_FAIL;
+    }
+    state(PAGE_POWER, 12000);
+    last_result = "paging paired Wii";
+    ESP_LOGI(TAG, "Paging paired Wii");
+    return ESP_OK;
+}
+
+static esp_err_t bridge_control(enum bridge_action action, struct bridge_status *status)
+{
+    if (xSemaphoreTake(bridge_lock, pdMS_TO_TICKS(500)) != pdTRUE) {
+        return ESP_ERR_TIMEOUT;
+    }
+    esp_err_t result = ESP_OK;
+    if (action != BRIDGE_STATUS) {
+        if (!storage_ready || operation != IDLE) {
+            result = ESP_ERR_INVALID_STATE;
+        } else if (action == BRIDGE_PAIR) {
+            result = start_pairing();
+        } else if (action == BRIDGE_UNPAIR) {
+            result = forget_bond();
+        } else {
+            result = page_wii(action == BRIDGE_SHUTDOWN ? SHUTDOWN : WAKE);
+        }
+    }
+    *status = (struct bridge_status){states[operation], last_result, has_bond,
+                                     storage_ready && operation != FAULT};
+    xSemaphoreGive(bridge_lock);
+    return result;
 }
 
 static void serial_command(const char *line)
 {
-    static const char *const states[] = {
-        "idle", "sync window", "sync link", "power connection",
-        "opening shutdown HID", "shutdown hold", "disconnecting", "fault"
-    };
     if (!strcmp(line, "help")) {
-        puts("Commands: pair, status, power, power auth, shutdown, probe, unpair, help");
+        puts("Commands: pair, status, power, power auth, shutdown, probe, unpair, wifi, wifi setup");
+    } else if (!strcmp(line, "wifi")) {
+        network_show_setup();
+    } else if (!strcmp(line, "wifi setup")) {
+        network_enter_setup();
     } else if (!strcmp(line, "status")) {
         printf("Bridge: %s, bond: %s, Wii power: unknown\n", states[operation],
                has_bond ? "stored" : storage_ready ? "none" : "storage error");
@@ -620,33 +690,21 @@ static void serial_command(const char *line)
     } else if (operation != IDLE || !storage_ready) {
         puts("Bridge unavailable or busy. Use status.");
     } else if (!strcmp(line, "pair")) {
-        const uint8_t discoverable = 3;
-        if (queue_command(SCAN_ENABLE, &discoverable, 1)) {
-            state(SYNC_WINDOW, 20000);
-            puts("Sync window open for 20 seconds. Press the Wii's red SYNC button briefly.");
-        }
+        start_pairing();
     } else if (!strcmp(line, "unpair")) {
         forget_bond();
     } else if (!strcmp(line, "power") || !strcmp(line, "power auth") ||
                !strcmp(line, "probe") || !strcmp(line, "shutdown")) {
-        if (!has_bond) {
-            puts("No saved Wii bond. Use pair first.");
-            return;
-        }
-        power_request = WAKE;
+        enum power_request request = WAKE;
         if (!strcmp(line, "power auth")) {
-            power_request = AUTHENTICATED_POWER;
+            request = AUTHENTICATED_POWER;
         } else if (!strcmp(line, "probe")) {
-            power_request = PROBE;
+            request = PROBE;
         } else if (!strcmp(line, "shutdown")) {
-            power_request = SHUTDOWN;
+            request = SHUTDOWN;
         }
-        // Basic-rate ACL packets, scan repetition R1, unknown clock offset, allow role switch.
-        uint8_t parameters[13] = {0, 0, 0, 0, 0, 0, 0x1e, 0xff, 1, 0, 0, 0, 1};
-        memcpy(parameters, saved.address, ADDRESS_SIZE);
-        if (queue_command(CREATE_CONNECTION, parameters, sizeof(parameters))) {
-            state(PAGE_POWER, 12000);
-            puts("Paging paired Wii. The command does not verify the console's power state.");
+        if (page_wii(request) == ESP_ERR_NOT_FOUND) {
+            puts("No saved Wii bond. Use pair first.");
         }
     } else {
         puts("Unknown command. Use help.");
@@ -663,6 +721,7 @@ static void check_timeout(void)
         if (queue_command(SCAN_ENABLE, &disabled, 1)) {
             state(IDLE, 0);
         }
+        last_result = "pairing window expired";
         ESP_LOGI(TAG, "Sync window expired");
     } else if (operation == SHUTDOWN_HOLD && hid_link_ready() &&
                hid_controls_initialized() && handle != NO_HANDLE) {
@@ -671,6 +730,7 @@ static void check_timeout(void)
                (operation == SYNC_LINK || operation == PAGE_POWER ||
                 operation == SHUTDOWN_HID || operation == SHUTDOWN_HOLD)) {
         if (operation == SHUTDOWN_HID || operation == SHUTDOWN_HOLD) {
+            last_result = "shutdown HID session did not initialize";
             ESP_LOGW(TAG, "Shutdown stopped because an active HID session was unavailable");
         }
         if (operation == SYNC_LINK && !sync_bond_saved) {
@@ -707,6 +767,8 @@ void app_main(void)
         ESP_LOGE(TAG, "NVS unavailable: %s", esp_err_to_name(result));
     }
 
+    bridge_lock = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK(bridge_lock ? ESP_OK : ESP_ERR_NO_MEM);
     incoming = xQueueCreate(24, sizeof(struct packet));
     commands = xQueueCreate(8, sizeof(struct command));
     acl_output = xQueueCreate(12, sizeof(struct command));
@@ -723,17 +785,23 @@ void app_main(void)
     if (!configure_controller()) {
         state(FAULT, 0);
     }
-    printf("Wii Bridge serial-only prototype. Controller %s. Type help and press Enter.\n",
+    printf("Wii Bridge. Bluetooth controller %s. Type help and press Enter.\n",
            operation == FAULT ? "setup failed" : "ready");
+    result = network_start(bridge_control);
+    if (result != ESP_OK) {
+        ESP_LOGE(TAG, "Network startup failed: %s", esp_err_to_name(result));
+    }
 
     char line[32];
     size_t used = 0;
     bool overflow = false;
     while (true) {
-        transmit();
         struct packet packet;
-        // Wait one RTOS tick for Bluetooth, then service the serial console.
-        if (xQueueReceive(incoming, &packet, 1) == pdTRUE) {
+        // Keep the idle wait outside the lock so HTTP actions can inspect and use the bridge.
+        bool received = xQueueReceive(incoming, &packet, 1) == pdTRUE;
+        xSemaphoreTake(bridge_lock, portMAX_DELAY);
+        transmit();
+        if (received) {
             if (packet.data[0] == HCI_ACL) {
                 handle_acl(&packet);
             } else if (packet.data[0] == HCI_EVENT && packet.length >= 3 &&
@@ -779,5 +847,6 @@ void app_main(void)
             state(SHUTDOWN_HID, 8000);
         }
         check_timeout();
+        xSemaphoreGive(bridge_lock);
     }
 }

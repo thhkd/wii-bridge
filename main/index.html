@@ -1,0 +1,116 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Wii Bridge</title>
+<style>
+:root { color-scheme:light dark; font:16px system-ui,sans-serif; }
+body { max-width:44rem; margin:0 auto; padding:clamp(1rem,4vw,2.5rem); }
+h1 { margin-top:0; } section,details { border:1px solid #8a8a8a; border-radius:.7rem; padding:1rem; margin:1rem 0; }
+form,.actions { display:flex; flex-wrap:wrap; gap:.65rem; align-items:end; } label { display:grid; gap:.3rem; flex:1 1 12rem; }
+input,button { font:inherit; padding:.6rem; border:1px solid #777; border-radius:.35rem; min-width:0; }
+button { cursor:pointer; } .primary { background:#165f9a; color:white; border-color:#165f9a; }
+output { display:block; overflow-wrap:anywhere; padding:.5rem 0; } summary { cursor:pointer; } details form { margin-top:1rem; }
+</style>
+<h1>Wii Bridge</h1>
+<section aria-label="Authentication">
+<form id="auth">
+<label>API token<input id="token" type="password" maxlength="32" autocomplete="off" required></label>
+<button class="primary">Connect</button>
+</form>
+<output id="message" aria-live="polite"></output>
+</section>
+<div id="controls" hidden>
+<section aria-label="Wii controls">
+<h2>Console</h2>
+<div class="actions">
+<button class="primary" data-path="/api/power/on">Wake Wii</button>
+<button data-path="/api/power/off">Shut down Wii</button>
+<button data-path="/api/pair">Pair</button>
+<button data-path="/api/unpair" data-confirm="Forget the Wii pairing?">Unpair</button>
+</div>
+<output id="status" aria-live="polite"></output>
+</section>
+<details id="wifi">
+<summary>Wi-Fi configuration</summary>
+<form id="wifi-form">
+<label>Network name<input id="ssid" maxlength="32" required></label>
+<label>Wi-Fi password<input id="password" type="password" minlength="8" maxlength="63" required></label>
+<button class="primary">Save and restart</button>
+</form>
+</details>
+<details id="maintenance">
+<summary>Maintenance</summary>
+<form id="ota">
+<label>Wii Bridge firmware<input id="image" type="file" accept=".bin" required></label>
+<button>Upload and restart</button>
+</form>
+<p><button data-path="/api/reboot" data-confirm="Restart the bridge?">Reboot bridge</button></p>
+</details>
+</div>
+<script>
+'use strict';
+const el = id => document.getElementById(id);
+let token = '';
+let timer;
+async function request(path, body, headers = {}, method = 'POST') {
+  const res = await fetch(path, {method, body, cache:'no-store',
+    headers:{...headers, Authorization:'Bearer ' + token}});
+  const result = await res.json();
+  if (!res.ok) throw new Error(result.error || 'Request failed');
+  return result;
+}
+async function status() {
+  const s = await request('/api/status', undefined, {}, 'GET');
+  el('status').textContent = 'Bridge ' + s.firmware + ' · ' + s.operation + ' · ' +
+    (s.paired ? 'Wii paired' : 'Wii unpaired') + ' · Power state unknown. ' + s.last_result;
+  el('maintenance').hidden = s.setup_mode;
+  return s;
+}
+function feedback(text) { el('message').textContent = text; }
+el('auth').onsubmit = async event => {
+  event.preventDefault();
+  token = el('token').value.trim();
+  try {
+    const s = await status();
+    el('token').value = '';
+    el('controls').hidden = false;
+    el('wifi').open = s.setup_mode;
+    feedback(s.setup_mode ? 'Enter your home Wi-Fi credentials below.' : 'Connected to the bridge.');
+    clearInterval(timer);
+    timer = setInterval(() => status().catch(() => {}), 1800);
+  } catch (error) { el('controls').hidden = true; feedback(error.message); }
+};
+document.querySelectorAll('[data-path]').forEach(button => {
+  button.onclick = async () => {
+    if (button.dataset.confirm && !confirm(button.dataset.confirm)) return;
+    try {
+      const result = await request(button.dataset.path);
+      feedback(result.rebooting ? 'Bridge restarting.' :
+        button.dataset.path === '/api/pair' ? 'Briefly press the red SYNC button on the Wii.' : 'Request accepted.');
+      if (!result.rebooting) await status();
+    } catch (error) { feedback(error.message); }
+  };
+});
+el('wifi-form').onsubmit = async event => {
+  event.preventDefault();
+  try {
+    await request('/api/wifi', JSON.stringify({ssid:el('ssid').value,password:el('password').value}),
+                  {'Content-Type':'application/json'});
+    el('password').value = '';
+    feedback('Saved. Rejoin your home Wi-Fi and open the bridge at its new DHCP address.');
+  } catch (error) { feedback(error.message); }
+};
+el('ota').onsubmit = async event => {
+  event.preventDefault();
+  const button = event.submitter;
+  button.disabled = true;
+  feedback('Uploading firmware…');
+  try {
+    await request('/api/update', el('image').files[0], {'Content-Type':'application/octet-stream'});
+    feedback('Firmware accepted. The bridge is restarting.');
+  } catch (error) { feedback(error.message); }
+  finally { button.disabled = false; }
+};
+</script>
+</html>
