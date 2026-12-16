@@ -17,6 +17,7 @@ enum {
 
 struct channel {
     uint16_t peer;
+    uint8_t connection_id;
     bool local_configured;
     bool peer_configured;
 };
@@ -69,6 +70,51 @@ static void signal(hid_send_fn send, uint8_t code, uint8_t id,
     send(SIGNALING, message, length + 4);
 }
 
+static uint8_t new_identifier(void)
+{
+    if (++next_identifier == 0) {
+        ++next_identifier;
+    }
+    return next_identifier;
+}
+
+static void configure_channel(const struct channel *channel, hid_send_fn send)
+{
+    uint8_t request[4] = {0};
+    write16(request, channel->peer);
+    signal(send, 0x04, new_identifier(), request, sizeof(request));
+}
+
+bool hid_link_ready(void)
+{
+    return channel_ready(CONTROL) && channel_ready(INTERRUPT);
+}
+
+void hid_send_neutral(hid_send_fn send)
+{
+    if (hid_link_ready()) {
+        const uint8_t report[] = {0xa1, 0x30, 0, 0};
+        send(channels[INTERRUPT - SDP].peer, report, sizeof(report));
+    }
+}
+
+void hid_connect(hid_send_fn send)
+{
+    uint16_t cid = hid_control_ready() ? INTERRUPT : CONTROL;
+    struct channel *channel = &channels[cid - SDP];
+    if (channel->peer || channel->connection_id) {
+        return;
+    }
+
+    const uint16_t psm = cid == CONTROL ? 0x11 : 0x13;
+    uint8_t request[4];
+    write16(request, psm);
+    write16(request + 2, cid);
+    channel->connection_id = new_identifier();
+    signal(send, 0x02, channel->connection_id, request, sizeof(request));
+    ESP_LOGI("hid", "Requested outgoing L2CAP PSM 0x%02x", psm);
+}
+
 static void receive_signal(hid_send_fn send, uint8_t code, uint8_t id,
                            const uint8_t *body, size_t length)
 {
@@ -94,12 +140,34 @@ static void receive_signal(hid_send_fn send, uint8_t code, uint8_t id,
         write16(reply + 2, peer);
         signal(send, 0x03, id, reply, 8);
 
-        write16(reply, peer);
-        write16(reply + 2, 0);
-        if (++next_identifier == 0) {
-            ++next_identifier;
+        configure_channel(&channels[local - SDP], send);
+        return;
+    }
+    case 0x03: { // Connection Response
+        if (length != 8) {
+            return;
         }
-        signal(send, 0x04, next_identifier, reply, 4);
+        uint16_t local = read16(body + 2);
+        if (local < CONTROL || local > INTERRUPT) {
+            return;
+        }
+        struct channel *channel = &channels[local - SDP];
+        if (!channel->connection_id || channel->connection_id != id) {
+            return;
+        }
+        uint16_t result = read16(body + 4);
+        if (result == 0x01) {
+            return; // The peer will send its final response with the same identifier.
+        }
+        uint16_t peer = read16(body);
+        if (result != 0 || peer < 0x40) {
+            ESP_LOGW("hid", "Outgoing L2CAP CID 0x%04x rejected, result 0x%04x", local, result);
+            return; // The bridge's session timeout bounds this attempt.
+        }
+        channel->connection_id = 0;
+        channel->peer = peer;
+        ESP_LOGI("hid", "Opened outgoing L2CAP CID 0x%04x", local);
+        configure_channel(channel, send);
         return;
     }
     case 0x04: { // Configuration Request
@@ -203,9 +271,8 @@ void hid_receive(uint16_t cid, const uint8_t *data, size_t length, hid_send_fn s
         leds = data[2] & 0xf0;
         break;
     case 0x12: {
-        const uint8_t neutral[] = {0xa1, 0x30, 0, 0};
         if (length >= 4 && data[3] == 0x30) {
-            send(interrupt->peer, neutral, sizeof(neutral));
+            hid_send_neutral(send);
         }
         break;
     }

@@ -43,8 +43,17 @@ enum operation {
     SYNC_WINDOW,
     SYNC_LINK,
     PAGE_POWER,
+    SHUTDOWN_HID,
+    SHUTDOWN_HOLD,
     CLOSING,
     FAULT,
+};
+
+enum power_request {
+    WAKE,
+    AUTHENTICATED_POWER,
+    PROBE,
+    SHUTDOWN,
 };
 
 struct packet {
@@ -84,12 +93,14 @@ static bool authenticated;
 static bool sync_auth_requested;
 static bool sync_bond_saved;
 static bool power_sent;
-static bool force_auth;
-static bool probe;
+static enum power_request power_request;
+static bool shutdown_neutral_sent;
 static bool storage_ready;
 
 static enum operation operation;
 static int64_t deadline;
+
+static void send_acl(uint16_t cid, const uint8_t *data, size_t length);
 
 static uint16_t read16(const uint8_t *p)
 {
@@ -255,9 +266,10 @@ static void request_auth(void)
 
 static void send_power_disconnect(void)
 {
-    ESP_LOGI(TAG, "Requesting HCI disconnect reason 0x%02x", probe ? NORMAL_REASON : POWER_REASON);
-    power_sent = !probe;
-    end_link(probe ? NORMAL_REASON : POWER_REASON);
+    uint8_t reason = power_request == PROBE ? NORMAL_REASON : POWER_REASON;
+    ESP_LOGI(TAG, "Requesting HCI disconnect reason 0x%02x", reason);
+    power_sent = reason == POWER_REASON;
+    end_link(reason);
 }
 
 static void save_bond_if_complete(void)
@@ -335,7 +347,8 @@ static void handle_connection_complete(const uint8_t *p)
     if (!same_address(p + 3, expected) || p[9] != 1) {
         ESP_LOGW(TAG, "Unexpected ACL peer");
         end_link(NORMAL_REASON);
-    } else if (operation == PAGE_POWER && force_auth) {
+    } else if (operation == PAGE_POWER &&
+               (power_request == AUTHENTICATED_POWER || power_request == SHUTDOWN)) {
         request_auth();
     } else if (operation == PAGE_POWER) {
         // Match the observed Wii Remote sequence: no HID, no extra authentication round trip.
@@ -385,7 +398,11 @@ static void handle_authentication(const uint8_t *p)
     }
     ESP_LOGI(TAG, "Authentication succeeded");
     authenticated = true;
-    if (operation == PAGE_POWER) {
+    if (operation == PAGE_POWER && power_request == SHUTDOWN) {
+        shutdown_neutral_sent = false;
+        state(SHUTDOWN_HID, 8000);
+        hid_connect(send_acl);
+    } else if (operation == PAGE_POWER) {
         send_power_disconnect();
     } else {
         if (has_bond && !got_key && same_address(candidate.address, saved.address)) {
@@ -439,7 +456,8 @@ static void send_acl(uint16_t cid, const uint8_t *data, size_t length)
 
 static void handle_acl(const struct packet *packet)
 {
-    if (operation != SYNC_LINK || packet->length < 5) {
+    if ((operation != SYNC_LINK && operation != SHUTDOWN_HID &&
+         operation != SHUTDOWN_HOLD) || packet->length < 5) {
         return;
     }
     const uint8_t *p = packet->data;
@@ -466,11 +484,25 @@ static void handle_acl(const struct packet *packet)
     if (acl_used == acl_expected) {
         hid_receive(read16(acl_reassembly + 2), acl_reassembly + 4, acl_used - 4, send_acl);
         acl_used = 0;
-        if (hid_control_ready() && !sync_auth_requested && !authenticated) {
-            sync_auth_requested = true;
-            request_auth();
+        if (operation == SYNC_LINK) {
+            if (hid_control_ready() && !sync_auth_requested && !authenticated) {
+                sync_auth_requested = true;
+                request_auth();
+            }
+            save_bond_if_complete();
+        } else if (operation == SHUTDOWN_HID) {
+            if (!hid_link_ready()) {
+                hid_connect(send_acl);
+            } else if (!shutdown_neutral_sent) {
+                hid_send_neutral(send_acl);
+                shutdown_neutral_sent = true;
+                ESP_LOGI(TAG, "Shutdown HID channels are open; waiting for Wii output");
+            }
+            if (hid_link_ready() && hid_session_started()) {
+                ESP_LOGI(TAG, "Wii HID session active; starting 2-second shutdown hold");
+                state(SHUTDOWN_HOLD, 2000);
+            }
         }
-        save_bond_if_complete();
     }
 }
 
@@ -575,13 +607,19 @@ static void forget_bond(void)
 static void serial_command(const char *line)
 {
     static const char *const states[] = {
-        "idle", "sync window", "sync link", "power connection", "disconnecting", "fault"
+        "idle", "sync window", "sync link", "power connection",
+        "opening shutdown HID", "shutdown hold", "disconnecting", "fault"
     };
     if (!strcmp(line, "help")) {
-        puts("Commands: pair, status, power, power auth, probe, unpair, help");
+        puts("Commands: pair, status, power, power auth, shutdown, probe, unpair, help");
     } else if (!strcmp(line, "status")) {
         printf("Bridge: %s, bond: %s, Wii power: unknown\n", states[operation],
                has_bond ? "stored" : storage_ready ? "none" : "storage error");
+    } else if (!strcmp(line, "shutdown") && operation == SYNC_LINK &&
+               sync_bond_saved && hid_link_ready()) {
+        power_request = SHUTDOWN;
+        ESP_LOGI(TAG, "Using the active sync HID session for the 2-second shutdown hold");
+        state(SHUTDOWN_HOLD, 2000);
     } else if (operation != IDLE || !storage_ready) {
         puts("Bridge unavailable or busy. Use status.");
     } else if (!strcmp(line, "pair")) {
@@ -592,13 +630,20 @@ static void serial_command(const char *line)
         }
     } else if (!strcmp(line, "unpair")) {
         forget_bond();
-    } else if (!strcmp(line, "power") || !strcmp(line, "power auth") || !strcmp(line, "probe")) {
+    } else if (!strcmp(line, "power") || !strcmp(line, "power auth") ||
+               !strcmp(line, "probe") || !strcmp(line, "shutdown")) {
         if (!has_bond) {
             puts("No saved Wii bond. Use pair first.");
             return;
         }
-        force_auth = !strcmp(line, "power auth");
-        probe = !strcmp(line, "probe");
+        power_request = WAKE;
+        if (!strcmp(line, "power auth")) {
+            power_request = AUTHENTICATED_POWER;
+        } else if (!strcmp(line, "probe")) {
+            power_request = PROBE;
+        } else if (!strcmp(line, "shutdown")) {
+            power_request = SHUTDOWN;
+        }
         // Basic-rate ACL packets, scan repetition R1, unknown clock offset, allow role switch.
         uint8_t parameters[13] = {0, 0, 0, 0, 0, 0, 0x1e, 0xff, 1, 0, 0, 0, 1};
         memcpy(parameters, saved.address, ADDRESS_SIZE);
@@ -622,7 +667,14 @@ static void check_timeout(void)
             state(IDLE, 0);
         }
         ESP_LOGI(TAG, "Sync window expired");
-    } else if ((operation == SYNC_LINK || operation == PAGE_POWER) && handle != NO_HANDLE) {
+    } else if (operation == SHUTDOWN_HOLD && hid_link_ready() && handle != NO_HANDLE) {
+        send_power_disconnect();
+    } else if (handle != NO_HANDLE &&
+               (operation == SYNC_LINK || operation == PAGE_POWER ||
+                operation == SHUTDOWN_HID || operation == SHUTDOWN_HOLD)) {
+        if (operation == SHUTDOWN_HID || operation == SHUTDOWN_HOLD) {
+            ESP_LOGW(TAG, "Shutdown stopped because an active HID session was unavailable");
+        }
         if (operation == SYNC_LINK && !sync_bond_saved) {
             ESP_LOGW(TAG, "Sync timed out (auth=%u, key=%u, HID=%u)",
                      authenticated, got_key, hid_session_started());
