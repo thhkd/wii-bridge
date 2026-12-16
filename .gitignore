@@ -4,3 +4,10 @@
 /managed_components/
 *.log
 .env*
+
+# Device-specific secrets and flash captures
+secrets.yaml
+secrets.yml
+*credentials*.json
+*nvs*.bin
+/firmware/

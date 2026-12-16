@@ -4,7 +4,9 @@ ESP32 Wi-Fi to Bluetooth Classic bridge for Nintendo Wii power control and Home 
 
 ## Build and flash
 
-Use the original ESP32-WROOM-32 with 4 MB flash and Bluetooth Classic. The reproducible build uses ESP-IDF `v5.5.6-787-g3da43e9ec1b` (commit `3da43e9ec1b92ca238b32e5741279981d9091369`) and Python 3.13.0 on macOS arm64. This checkout's `idf.py flash` invokes its bundled esptool 4.14.0. There are no external components or submodules.
+Use the original ESP32-WROOM-32 with 4 MB flash and Bluetooth Classic. ESP32-C3, ESP32-S3, and ESP32-C6 boards cannot run this Bluetooth Classic firmware.
+
+Get the app binary or the complete USB flash bundle from [GitHub Releases](https://github.com/thhkd/wii-bridge/releases). Install the full USB bundle the first time. For later updates on this partition layout, upload the standalone app binary in **Maintenance**. The reproducible build uses ESP-IDF `v5.5.6-787-g3da43e9ec1b` (commit `3da43e9ec1b92ca238b32e5741279981d9091369`) and Python 3.13.0 on macOS arm64. This checkout's `idf.py flash` invokes its bundled esptool 4.14.0. There are no external components or submodules.
 
 From the repository directory, use a dedicated build configuration for the first network-capable USB flash. The new partition table preserves the existing NVS partition, including the Wii bond.
 
@@ -39,7 +41,7 @@ The monitor is 115200 baud. Type a command and press Enter. Exit the monitor wit
 
 The initial AP uses a shared password and local HTTP. Anyone connected to that setup AP can start onboarding before it is finished. Provision from a trusted location and finish setup to close the AP. A failed connection test leaves the bridge in setup without saving the credentials. The firmware sets its DHCP hostname to `wii-bridge`. Use the displayed DHCP IP until you have a reservation or a local DNS record.
 
-The ESP32 rejoins its saved network automatically. The control page is open to devices that can reach the ESP32 on a trusted LAN. It can manage power, pairing, Wi-Fi, key generation, and OTA. Keep the bridge on your trusted network. Browser requests use a same-origin header and the bridge's current IPv4 address or its supported local names (`wii-bridge`, `wii-bridge.home.arpa`, or `wii-bridge.local` if local DNS resolves that name). The device uses local HTTP and does not provide TLS or signed-image enforcement.
+The ESP32 rejoins its saved network automatically. The control page is open to devices that can reach the ESP32 on a trusted LAN. It can manage power, pairing, Wi-Fi, key generation, and OTA. Keep the bridge on your trusted network. Open the bridge from any browser using its IPv4 address or a configured local DNS name ending in `.home.arpa` or `.local`, such as `wiibridge.home.arpa`. No sign-in, remembered session, or Home Assistant key is needed for the controls. The firmware does not create DNS records. The device uses local HTTP and does not provide TLS or signed-image enforcement.
 
 Use **Wi-Fi configuration → Scan Wi-Fi** to find nearby 2.4 GHz networks when changing Wi-Fi later. A selection fills the network name, and manual entry remains available.
 
@@ -61,33 +63,45 @@ In the browser, no sign-in or copied key is required. For Home Assistant, open *
 
 OTA writes the inactive app partition, validates the image and its project name, and then selects it for the next boot. Each slot is 0x1f0000 bytes. Upload the application binary, such as `build/lan/wii-bridge.bin`. Recover via USB if an uploaded image cannot boot or join Wi-Fi. Hardware OTA validation is pending.
 
-### Home Assistant example
+### Home Assistant scripts
 
-Add the following under `rest_command` in Home Assistant's `configuration.yaml` and restart Home Assistant.
+1. Open the bridge’s web interface and select **Home Assistant → Generate key**. Save the value shown. The web interface shows a newly generated key once.
+2. Add the three actions to Home Assistant’s `configuration.yaml`. If the file already has a `rest_command:` section, merge the entries under that section.
+3. In Home Assistant’s private `secrets.yaml`, set `wii_bridge_authorization: "Bearer YOUR_GENERATED_KEY"`. Replace the placeholder with your key. If you copied the full authorization value from the bridge, paste it as-is inside the quotes.
+4. Check the configuration and reload REST commands. Restart Home Assistant if this is the first time you have added the `rest_command` integration.
 
 ```yaml
 rest_command:
-  wii_wake:
-    url: !secret wii_bridge_wake_url
+  wii_bridge_wake:
+    url: "http://wiibridge.home.arpa/api/power/on"
     method: post
     headers:
       Authorization: !secret wii_bridge_authorization
-  wii_shutdown:
-    url: !secret wii_bridge_shutdown_url
+  wii_bridge_shutdown:
+    url: "http://wiibridge.home.arpa/api/power/off"
     method: post
+    headers:
+      Authorization: !secret wii_bridge_authorization
+  wii_bridge_status:
+    url: "http://wiibridge.home.arpa/api/status"
+    method: get
     headers:
       Authorization: !secret wii_bridge_authorization
 ```
 
-In your private `secrets.yaml`, replace the example hostname with the ESP32's IP address or DNS name and select **Home Assistant → Generate key** on the bridge controls page and copy the authorization value in place of `Bearer YOUR_TOKEN`.
+Replace `wiibridge.home.arpa` with the bridge’s reserved IP if you have no local DNS record. In the visual script editor, choose **Add action** and search for `wii_bridge`. In YAML, add either action to the script’s sequence:
 
 ```yaml
-wii_bridge_wake_url: "http://wii-bridge.home.arpa/api/power/on"
-wii_bridge_shutdown_url: "http://wii-bridge.home.arpa/api/power/off"
-wii_bridge_authorization: "Bearer YOUR_TOKEN"
+- action: rest_command.wii_bridge_wake
 ```
 
-Call `rest_command.wii_wake` and `rest_command.wii_shutdown` from separate Home Assistant buttons, scripts, or automations. The bridge does not expose a stateful switch. See the [Home Assistant RESTful Command documentation](https://www.home-assistant.io/integrations/rest_command/).
+```yaml
+- action: rest_command.wii_bridge_shutdown
+```
+
+Run `rest_command.wii_bridge_status` in **Developer Tools → Actions** to check connectivity and authentication without changing the Wii’s power. The response reports the bridge and pairing status. Wii power is unknown. See [Home Assistant’s RESTful Command documentation](https://www.home-assistant.io/integrations/rest_command/).
+
+Device Wi-Fi credentials, pairing data, and generated integration keys are stored on the configured device. The repository and release images contain no device-specific credentials. The first-time setup code `12345678` is a documented shared default.
 
 ## Bluetooth sequence
 
@@ -101,8 +115,8 @@ The HID responses cover synchronization diagnostics and a neutral controller rep
 
 | Test | Status |
 |---|---|
-| Build with the specified ESP-IDF for 4 MB ESP32 | Passed through 0.3.0. |
-| Wi-Fi, REST, Home Assistant and OTA on the ESP32 | 0.2.1 initially found no SSIDs. The bridge joined the test network with 0.2.2 and presented its LAN sign-in page. The 0.3.0 open LAN controls, settings scan, and Home Assistant key still need hardware validation. |
+| Build with the specified ESP-IDF for 4 MB ESP32 | Passed through 0.3.1. |
+| Wi-Fi, REST, Home Assistant and OTA on the ESP32 | 0.2.1 initially found no SSIDs. The bridge joined the test network with 0.2.2 and presented its LAN sign-in page. Web wake and shutdown were confirmed on the ESP32. Home Assistant signed status requests returned HTTP 200. The 0.3.1 local DNS change is covered by a host-side request test. |
 | Flash and serial boot | 0.1.0 passed on the ESP32-D0WD-V3. Esptool verified all three flash writes, and the firmware reported `Controller ready` at 115200 baud. |
 | Initial sync | 0.1.0 saved a key after Bluetooth authentication, before HID initialized. 0.1.1 adds a minimal HID SDP responder and requires HID initialization before storing a fresh bond. A fresh 0.1.1 pairing was followed by a confirmed wake. |
 | HCI power transaction | Passed twice at the controller. The bridge requested `0x15` and received successful local disconnect completion with reason `0x16`. A later page attempt returned HCI status `0x13` before any power request. |

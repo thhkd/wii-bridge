@@ -202,6 +202,22 @@ static bool from_setup_ap(httpd_req_t *req)
     return setup_mode && request_at(req, setup_ap);
 }
 
+static bool local_dns_name(const char *hostname)
+{
+    if (!strcasecmp(hostname, "wii-bridge") || !strcasecmp(hostname, "wiibridge")) {
+        return true;
+    }
+    size_t length = strlen(hostname);
+    const char *const suffixes[] = {".home.arpa", ".local"};
+    for (size_t i = 0; i < sizeof(suffixes) / sizeof(suffixes[0]); ++i) {
+        size_t suffix_length = strlen(suffixes[i]);
+        if (length > suffix_length && !strcasecmp(hostname + length - suffix_length, suffixes[i])) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static bool web_request(httpd_req_t *req, esp_netif_t *interface)
 {
     char marker[4], host[64], origin[80];
@@ -226,9 +242,7 @@ static bool web_request(httpd_req_t *req, esp_netif_t *interface)
         }
         *port = '\0';
     }
-    if (strcmp(hostname, address) && (interface != station ||
-        (strcasecmp(hostname, "wii-bridge") && strcasecmp(hostname, "wii-bridge.home.arpa") &&
-         strcasecmp(hostname, "wii-bridge.local")))) {
+    if (strcmp(hostname, address) && (interface != station || !local_dns_name(hostname))) {
         return false;
     }
     // A browser cannot set a custom header cross-origin without an accepted preflight.
