@@ -41,9 +41,9 @@ The monitor is 115200 baud. Type a command and press Enter. Exit the monitor wit
 
 The initial AP uses a shared password and local HTTP. Anyone connected to that setup AP can start onboarding before it is finished. Provision from a trusted location and finish setup to close the AP. A failed connection test leaves the bridge in setup without saving the credentials. The firmware sets its DHCP hostname to `wii-bridge`. Use the displayed DHCP IP until you have a reservation or a local DNS record.
 
-The ESP32 rejoins its saved network automatically. The control page is open to devices that can reach the ESP32 on a trusted LAN. It can manage power, pairing, Wi-Fi, key generation, and OTA. Keep the bridge on your trusted network. Open the bridge from any browser using its IPv4 address or a configured local DNS name ending in `.home.arpa` or `.local`, such as `wiibridge.home.arpa`. No sign-in, remembered session, or Home Assistant key is needed for the controls. The firmware does not create DNS records. The device uses local HTTP and does not provide TLS or signed-image enforcement.
+The ESP32 rejoins its saved network automatically. The control page is open to devices that can reach the ESP32 on a trusted LAN. Use the **Wii** tab for power and pairing, **Wi-Fi** for network settings, **Home Assistant** for integration keys, and **Maintenance** for firmware updates and restarts. Keep the bridge on your trusted network. Open the bridge from any browser using its IPv4 address or a configured local DNS name ending in `.home.arpa` or `.local`, such as `wiibridge.home.arpa`. No sign-in, remembered session, or Home Assistant key is needed for the controls. The firmware does not create DNS records. The device uses local HTTP and does not provide TLS or signed-image enforcement.
 
-Use **Wi-Fi configuration → Scan Wi-Fi** to find nearby 2.4 GHz networks when changing Wi-Fi later. A selection fills the network name, and manual entry remains available.
+Use **Wi-Fi → Scan Wi-Fi** to find nearby 2.4 GHz networks when changing Wi-Fi later. A selection fills the network name, and manual entry remains available.
 
 ### REST API
 
@@ -61,7 +61,7 @@ In the browser, no sign-in or copied key is required. For Home Assistant, open *
 | GET / POST | `/api/wifi/scan` | Read or start a Wi-Fi scan from the web page. |
 | POST | `/api/update` | Upload a raw Wii Bridge application `.bin` in station mode while the bridge is idle. |
 
-OTA writes the inactive app partition, validates the image and its project name, and then selects it for the next boot. Each slot is 0x1f0000 bytes. Upload the application binary, such as `build/lan/wii-bridge.bin`. Recover via USB if an uploaded image cannot boot or join Wi-Fi. Hardware OTA validation is pending.
+OTA writes the inactive app partition, validates the image and its project name, and then selects it for the next boot. Each slot is 0x1f0000 bytes. Upload the application binary, such as `build/lan/wii-bridge.bin`. Recover via USB if an uploaded image cannot boot or join Wi-Fi. Use **Maintenance → OTA firmware (.bin)** to install an OTA release.
 
 ### Home Assistant scripts
 

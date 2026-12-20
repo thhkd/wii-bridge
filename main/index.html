@@ -4,19 +4,106 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Wii Bridge</title>
 <style>
-:root { color-scheme:light dark; font:16px system-ui,sans-serif; }
-body { max-width:44rem; margin:0 auto; padding:clamp(1rem,4vw,2.5rem); }
-h1 { margin-top:0; } section,details { border:1px solid #8a8a8a; border-radius:.7rem; padding:1rem; margin:1rem 0; }
-[hidden] { display:none !important; }
-form,.actions { display:flex; flex-wrap:wrap; gap:.65rem; align-items:end; } label { display:grid; gap:.3rem; flex:1 1 12rem; }
-input,button,select { font:inherit; padding:.6rem; border:1px solid #777; border-radius:.35rem; min-width:0; }
-button { cursor:pointer; } .primary { background:#165f9a; color:white; border-color:#165f9a; }
-output { display:block; overflow-wrap:anywhere; padding:.5rem 0; } summary { cursor:pointer; } details form { margin-top:1rem; }
-.network-field { width:100%; display:grid; grid-template-columns:1fr auto; gap:.4rem .65rem; align-items:center; }
-.network-field label { display:block; }
-.network-field input,.network-field select,.network-field output { grid-column:1 / -1; }
+:root {
+  color-scheme: light dark;
+  font: 16px/1.5 system-ui, sans-serif;
+  --bg: #eef3f7;
+  --card: #fff;
+  --surface: #f5f8fb;
+  --ink: #162638;
+  --muted: #46596e;
+  --line: #c7d3df;
+  --accent: #155c99;
+  --accent-ink: #fff;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #111923;
+    --card: #192535;
+    --surface: #121e2c;
+    --ink: #edf5fc;
+    --muted: #b5c6d9;
+    --line: #3a4e64;
+    --accent: #90d4ff;
+    --accent-ink: #0b2439;
+  }
+}
+* { box-sizing: border-box; }
+body {
+  max-width: 54rem;
+  margin: 0 auto;
+  padding: clamp(1rem, 5vw, 2.75rem);
+  background: var(--bg);
+  color: var(--ink);
+}
+[hidden], #message:empty { display: none !important; }
+header { display: flex; flex-wrap: wrap; gap: .5rem 1rem; justify-content: space-between; align-items: center; }
+h1 { font-size: clamp(1.8rem, 5vw, 2.4rem); letter-spacing: -.04em; margin: 0; }
+h2 { font-size: 1.35rem; margin: 0 0 .8rem; }
+h3 { font-size: 1rem; margin: 0 0 .55rem; }
+p { margin: .6rem 0 1rem; }
+p:last-child { margin-bottom: 0; }
+section {
+  margin: 1rem 0;
+  padding: clamp(1rem, 4vw, 1.65rem);
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: .9rem;
+}
+#bridge-version, .muted, label { color: var(--muted); }
+.tabs {
+  display: grid;
+  grid-template-columns: .7fr .9fr 1.25fr 1.15fr;
+  gap: .3rem;
+  padding: .3rem;
+  margin: 1.15rem 0 0;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: .75rem;
+}
+.tabs button { font-size: .94rem; border-color: transparent; background: transparent; }
+.tabs [aria-selected="true"] { color: var(--accent-ink); background: var(--accent); }
+.actions, form { display: flex; flex-wrap: wrap; gap: .65rem; align-items: end; }
+label { display: grid; gap: .3rem; flex: 1 1 12rem; }
+input, button, select {
+  min-width: 0;
+  min-height: 2.75rem;
+  padding: .55rem .8rem;
+  font: inherit;
+  color: var(--ink);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: .5rem;
+}
+button { cursor: pointer; font-weight: 600; }
+button:disabled { cursor: default; opacity: .55; }
+button:not(:disabled):hover { border-color: var(--accent); }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.primary { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); }
+a { color: var(--accent); }
+output { display: block; overflow-wrap: anywhere; margin-top: .75rem; }
+#message { padding: .6rem .85rem; border-inline-start: .2rem solid var(--accent); background: var(--card); }
+.console-status {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr));
+  gap: .65rem;
+  margin: 1.2rem 0 1rem;
+}
+.console-status div { padding: .6rem .8rem; background: var(--surface); border-radius: .5rem; }
+dt { font-size: .86rem; color: var(--muted); }
+dd { margin: .2rem 0 0; font-weight: 600; overflow-wrap: anywhere; }
+#console-operation { text-transform: capitalize; }
+.result { color: var(--muted); margin: 0 0 1.15rem; overflow-wrap: anywhere; }
+.panel-block { border-top: 1px solid var(--line); margin-top: 1.1rem; padding-top: 1rem; }
+.network-field { width: 100%; display: grid; grid-template-columns: 1fr auto; gap: .4rem .65rem; align-items: center; }
+.network-field input, .network-field select, .network-field output { grid-column: 1 / -1; }
+#setup-form, #key-result { margin-top: 1rem; }
+@media (max-width: 34rem) { .tabs { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
 </style>
-<h1>Wii Bridge</h1>
+<header>
+  <h1>Wii Bridge</h1>
+  <span id="bridge-version" hidden></span>
+</header>
 <section id="setup" aria-label="Wi-Fi setup" hidden>
 <h2>Connect to Wi-Fi</h2>
 <button class="primary" id="begin">Start setup and scan</button>
@@ -34,54 +121,75 @@ output { display:block; overflow-wrap:anywhere; padding:.5rem 0; } summary { cur
 <p><a id="bridge-address" hidden>Open Wii Bridge controls</a></p>
 </div>
 </section>
+<main id="controls" hidden>
+<div class="tabs" role="tablist" aria-label="Wii Bridge">
+  <button type="button" id="tab-wii" role="tab" aria-selected="true" aria-controls="wii">Wii</button>
+  <button type="button" id="tab-wifi" role="tab" aria-selected="false" aria-controls="wifi" tabindex="-1">Wi-Fi</button>
+  <button type="button" id="tab-ha" role="tab" aria-selected="false" aria-controls="ha" tabindex="-1">Home Assistant</button>
+  <button type="button" id="tab-maintenance" role="tab" aria-selected="false" aria-controls="maintenance" tabindex="-1">Maintenance</button>
+</div>
 <output id="message" aria-live="polite"></output>
-<div id="controls" hidden>
-<section aria-label="Wii controls">
-<h2>Console</h2>
-<div class="actions">
-<button class="primary" data-path="/api/power/on">Wake Wii</button>
-<button data-path="/api/power/off">Shut down Wii</button>
-<button data-path="/api/pair">Pair</button>
-<button data-path="/api/unpair" data-confirm="Forget the Wii pairing?">Unpair</button>
-</div>
-<output id="status" aria-live="polite"></output>
+<section id="wii" role="tabpanel" aria-labelledby="tab-wii" tabindex="0">
+  <h2>Console</h2>
+  <div class="actions">
+    <button class="primary" data-path="/api/power/on">Wake Wii</button>
+    <button data-path="/api/power/off">Shut down Wii</button>
+  </div>
+  <dl class="console-status">
+    <div><dt>Power state</dt><dd>Unknown</dd></div>
+    <div><dt>Pairing</dt><dd id="console-pairing"></dd></div>
+    <div><dt>Bluetooth</dt><dd id="console-bluetooth"></dd></div>
+    <div><dt>Bridge activity</dt><dd id="console-operation"></dd></div>
+  </dl>
+  <p class="result"><strong>Last result</strong> <span id="console-result" aria-live="polite"></span></p>
+  <div class="panel-block">
+    <h3>Pairing</h3>
+    <div class="actions">
+      <button data-path="/api/pair">Pair Wii</button>
+      <button data-path="/api/unpair" data-confirm="Forget the Wii pairing?">Unpair</button>
+    </div>
+  </div>
 </section>
-<details id="ha">
-<summary>Home Assistant</summary>
-<p>Generate a key for Home Assistant only if you plan to use it.</p>
-<div class="actions">
-<button type="button" id="generate-key">Generate key</button>
-<button type="button" id="delete-key" disabled>Delete key</button>
-</div>
-<output id="ha-status" aria-live="polite"></output>
-<div id="key-result" hidden>
-<label>Authorization<input id="ha-token" type="text" readonly></label>
-<p><button type="button" id="copy-token">Select authorization value</button></p>
-</div>
-</details>
-<details id="wifi">
-<summary>Wi-Fi configuration</summary>
-<form id="wifi-form">
-<div class="network-field">
-<label for="ssid">Network name</label>
-<button id="lan-scan" type="button">Scan Wi-Fi</button>
-<input id="ssid" maxlength="32" required>
-<select id="lan-networks" aria-label="Nearby 2.4 GHz networks" hidden></select>
-<output id="lan-scan-status" aria-live="polite" hidden></output>
-</div>
-<label>Wi-Fi password<input id="password" type="password" minlength="8" maxlength="63" required></label>
-<button class="primary">Save and restart</button>
-</form>
-</details>
-<details id="maintenance">
-<summary>Maintenance</summary>
-<form id="ota">
-<label>Wii Bridge firmware<input id="image" type="file" accept=".bin" required></label>
-<button>Upload and restart</button>
-</form>
-<p><button data-path="/api/reboot" data-confirm="Restart the bridge?">Reboot bridge</button></p>
-</details>
-</div>
+<section id="wifi" role="tabpanel" aria-labelledby="tab-wifi" tabindex="0" hidden>
+  <h2>Wi-Fi</h2>
+  <p class="muted">Current IP address <strong id="station-ip"></strong></p>
+  <form id="wifi-form">
+    <div class="network-field">
+      <label for="ssid">Network name</label>
+      <button id="lan-scan" type="button">Scan Wi-Fi</button>
+      <input id="ssid" maxlength="32" required>
+      <select id="lan-networks" aria-label="Nearby 2.4 GHz networks" hidden></select>
+      <output id="lan-scan-status" aria-live="polite" hidden></output>
+    </div>
+    <label>Wi-Fi password<input id="password" type="password" minlength="8" maxlength="63" required></label>
+    <button class="primary">Save and restart</button>
+  </form>
+</section>
+<section id="ha" role="tabpanel" aria-labelledby="tab-ha" tabindex="0" hidden>
+  <h2>Home Assistant</h2>
+  <p class="muted">Generate an integration key to call Wii Bridge from your Home Assistant scripts.</p>
+  <div class="actions">
+    <button class="primary" type="button" id="generate-key">Generate key</button>
+    <button type="button" id="delete-key" disabled>Delete key</button>
+  </div>
+  <output id="ha-status" aria-live="polite"></output>
+  <div id="key-result" hidden>
+    <label>Authorization<input id="ha-token" type="text" readonly></label>
+    <p><button type="button" id="copy-token">Select authorization value</button></p>
+  </div>
+</section>
+<section id="maintenance" role="tabpanel" aria-labelledby="tab-maintenance" tabindex="0" hidden>
+  <h2>Maintenance</h2>
+  <form id="ota">
+    <label>OTA firmware (.bin)<input id="image" type="file" accept=".bin" required></label>
+    <button class="primary">Upload and restart</button>
+  </form>
+  <div class="panel-block">
+    <button data-path="/api/reboot" data-confirm="Restart the bridge?">Reboot bridge</button>
+  </div>
+</section>
+</main>
+<output id="startup-error" aria-live="polite" hidden></output>
 <script>
 'use strict';
 const el = id => document.getElementById(id);
@@ -249,12 +357,43 @@ async function request(path, body, headers = {}, method = 'POST') {
   }
   return result;
 }
+const tabs = [...document.querySelectorAll('[role="tab"]')];
+
+function selectTab(activeTab) {
+  for (const tab of tabs) {
+    const selected = tab === activeTab;
+    tab.setAttribute('aria-selected', String(selected));
+    tab.tabIndex = selected ? 0 : -1;
+    el(tab.getAttribute('aria-controls')).hidden = !selected;
+  }
+}
+
+for (const [index, tab] of tabs.entries()) {
+  tab.onclick = () => selectTab(tab);
+  tab.onkeydown = event => {
+    const nextIndex = {
+      ArrowLeft: (index - 1 + tabs.length) % tabs.length,
+      ArrowRight: (index + 1) % tabs.length,
+      Home: 0,
+      End: tabs.length - 1,
+    }[event.key];
+    if (nextIndex === undefined) return;
+    event.preventDefault();
+    selectTab(tabs[nextIndex]);
+    tabs[nextIndex].focus();
+  };
+}
+
 async function status() {
   const s = await request('/api/status', undefined, {}, 'GET');
-  el('status').textContent = 'Bridge ' + s.firmware + ' · ' + s.operation + ' · ' +
-    (s.paired ? 'Wii paired' : 'Wii unpaired') + ' · Power state unknown. ' + s.last_result;
-  el('maintenance').hidden = s.setup_mode;
-  return s;
+  el('bridge-version').textContent = 'Firmware ' + s.firmware;
+  el('bridge-version').hidden = false;
+  el('console-pairing').textContent = s.paired ? 'Paired' : 'Unpaired';
+  el('console-bluetooth').textContent = s.bluetooth_ready ? 'Ready' : 'Unavailable';
+  el('console-operation').textContent = s.operation;
+  el('station-ip').textContent = s.station_ip;
+  const result = s.last_result === 'none' ? 'No command recorded' : s.last_result;
+  if (el('console-result').textContent !== result) el('console-result').textContent = result;
 }
 function feedback(text) { el('message').textContent = text; }
 function showKeyState(result) {
@@ -280,7 +419,12 @@ async function initialize() {
     timer = setInterval(() => status().catch(() => {}), 1800);
     showKeyState(await request('/api/integration/key', undefined, {}, 'GET'));
   } catch (error) {
-    feedback(error.message);
+    if (el('controls').hidden) {
+      el('startup-error').textContent = error.message;
+      el('startup-error').hidden = false;
+    } else {
+      feedback(error.message);
+    }
   }
 }
 
